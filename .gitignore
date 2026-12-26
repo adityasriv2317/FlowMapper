@@ -1,0 +1,15 @@
+# Rust build outputs
+/target/
+*.pdb
+
+# Installer staging & build outputs
+/dist/
+
+# Windows & IDE noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+*.log
+.vscode/
+.idea/
