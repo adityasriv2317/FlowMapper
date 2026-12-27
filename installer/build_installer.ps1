@@ -55,6 +55,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed with exit code $LASTEXITCODE"
 }
 
-$installer = Join-Path $distDir 'FlowMapper-Setup-0.3.0.exe'
+$cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
+$versionMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
+$appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '0.4.0' }
+$installer = Join-Path $distDir "FlowMapper-Setup-$appVersion.exe"
 $sizeMB = [Math]::Round((Get-Item $installer).Length / 1MB, 2)
 Write-Host "Installer ready: $installer ($sizeMB MB)"

@@ -10,6 +10,9 @@ use crate::services::LiveSnapshot;
 use crate::ui::gamepad::{build_live_gamepad, build_stick_visualizer};
 use crate::ui::palette::{card, card_compact, keycap, pill, section_header, UiColors};
 use crate::ui::{FlowMapperApp, Message};
+use crate::updater::{
+    UpdateStatus, APP_VERSION, GITHUB_ISSUES_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+};
 
 // =========================================================================
 // CONFIGURE PAGE
@@ -1299,6 +1302,7 @@ pub fn build_settings_page(
     app: &ApplicationState,
     snap: &LiveSnapshot,
     run_at_startup: bool,
+    update_status: &UpdateStatus,
     c: UiColors,
     ctx: &mut ViewContext<FlowMapperApp>,
 ) -> View {
@@ -1326,7 +1330,7 @@ pub fn build_settings_page(
                 .children((
                     section_header(
                         "On-Screen Keyboard (Auto-Typing)",
-                        "Automatically open a keyboard whenever you focus or click a text field so you can type effortlessly with a controller.",
+                        "Controller-navigable keyboard: D-Pad selects keys, A types, B backspaces, LT is Shift, Y is Enter, and LT + Y dismisses.",
                         c,
                     )
                     .grid_column(0),
@@ -1346,9 +1350,9 @@ pub fn build_settings_page(
             ),
             setting_row(
                 "Keyboard Type",
-                "Windows Touch Keyboard is modern and great for controller pointer typing; Classic OSK works everywhere",
+                "Flow Mapper Controller Keyboard never steals focus and supports D-Pad + A/B/LT/Y typing everywhere",
                 ComboBox::new()
-                    .width(260.0)
+                    .width(295.0)
                     .items_source(osk_items)
                     .selected_index(s.osk_kind.to_u8() as usize)
                     .on_selection_changed(ctx.callback(|idx: Option<usize>| {
@@ -1408,10 +1412,18 @@ pub fn build_settings_page(
             ),
             setting_row(
                 "Run Flow Mapper at Windows startup",
-                "Automatically launch Flow Mapper when you sign in to Windows (HKCU Run key)",
+                "Automatically launch Flow Mapper minimized to the system tray when you sign in to Windows (HKCU Run key)",
                 ToggleSwitch::new()
                     .is_on(run_at_startup)
                     .on_toggled(ctx.callback(Message::SetRunAtStartup)),
+                c,
+            ),
+            setting_row(
+                "Minimize to tray when closed",
+                "Keep Flow Mapper running in the system tray when closing the window instead of exiting",
+                ToggleSwitch::new()
+                    .is_on(s.minimize_to_tray_on_close)
+                    .on_toggled(ctx.callback(Message::SetMinimizeToTrayOnClose)),
                 c,
             ),
             setting_row(
@@ -1441,6 +1453,8 @@ pub fn build_settings_page(
         )),
     );
 
+    let updates_card = build_updates_card(app, update_status, true, c, ctx);
+
     let storage_card = card_compact(
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
@@ -1460,8 +1474,321 @@ pub fn build_settings_page(
 
     StackPanel::new()
         .spacing(12.0)
-        .children((osk_card, app_card, storage_card))
+        .children((osk_card, updates_card, app_card, storage_card))
         .into()
+}
+
+// =========================================================================
+// UPDATES CARD (SHARED BY SETTINGS & ABOUT)
+// =========================================================================
+
+pub fn build_updates_card(
+    app: &ApplicationState,
+    status: &UpdateStatus,
+    show_startup_toggle: bool,
+    c: UiColors,
+    ctx: &mut ViewContext<FlowMapperApp>,
+) -> Border {
+    let checking = matches!(status, UpdateStatus::Checking);
+
+    let (badge_text, badge_bg, badge_fg, detail_text) = match status {
+        UpdateStatus::Idle => (
+            format!("v{APP_VERSION}"),
+            c.subtle_bg,
+            c.muted_text,
+            "Check GitHub Releases (adityasriv2317/FlowMapper) for a newer installer.".to_string(),
+        ),
+        UpdateStatus::Checking => (
+            "Checking...".to_string(),
+            c.accent_soft,
+            c.accent,
+            "Contacting GitHub Releases API...".to_string(),
+        ),
+        UpdateStatus::UpToDate { latest_version, .. } => (
+            "Up to Date".to_string(),
+            c.success_soft,
+            c.success,
+            format!("You are running the latest version (v{APP_VERSION}; latest release: v{latest_version})."),
+        ),
+        UpdateStatus::UpdateAvailable(info) => (
+            format!("Update v{}", info.version),
+            c.warning_soft,
+            c.warning,
+            format!(
+                "New release available: {} ({}){}",
+                info.title,
+                if info.published_at.is_empty() {
+                    "latest"
+                } else {
+                    info.published_at.as_str()
+                },
+                if info.notes_preview.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", info.notes_preview)
+                }
+            ),
+        ),
+        UpdateStatus::NoReleasesYet => (
+            "No Releases".to_string(),
+            c.subtle_bg,
+            c.muted_text,
+            format!("You are on v{APP_VERSION}. No published GitHub releases were found yet."),
+        ),
+        UpdateStatus::Error(err) => (
+            "Check Failed".to_string(),
+            c.warning_soft,
+            c.warning,
+            err.clone(),
+        ),
+    };
+
+    let mut actions: Vec<View> = vec![Button::new()
+        .content(if checking {
+            "Checking..."
+        } else {
+            "Check for Updates"
+        })
+        .is_enabled(!checking)
+        .style(ButtonStyle::Accent)
+        .on_click(ctx.message(Message::CheckForUpdates))
+        .into()];
+
+    match status {
+        UpdateStatus::UpdateAvailable(info) => {
+            if let Some(ref dl) = info.download_url {
+                actions.push(
+                    Button::new()
+                        .content("Download Installer")
+                        .style(ButtonStyle::Accent)
+                        .on_click(ctx.message(Message::OpenUrl(dl.clone())))
+                        .into(),
+                );
+            }
+            actions.push(
+                Button::new()
+                    .content("Release Notes")
+                    .on_click(ctx.message(Message::OpenUrl(info.html_url.clone())))
+                    .into(),
+            );
+        }
+        UpdateStatus::UpToDate { release_url, .. } => {
+            actions.push(
+                Button::new()
+                    .content("View Release")
+                    .on_click(ctx.message(Message::OpenUrl(release_url.clone())))
+                    .into(),
+            );
+        }
+        _ => {
+            actions.push(
+                Button::new()
+                    .content("Open Releases Page")
+                    .on_click(ctx.message(Message::OpenUrl(GITHUB_RELEASES_URL.to_string())))
+                    .into(),
+            );
+        }
+    }
+
+    let mut body: Vec<View> = vec![
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(10.0)
+            .children((
+                section_header(
+                    "Updates",
+                    format!("Current version: v{APP_VERSION}  ·  Source: github.com/adityasriv2317/FlowMapper"),
+                    c,
+                )
+                .grid_column(0),
+                pill(badge_text, badge_bg, badge_fg, badge_fg).grid_column(1),
+            ))
+            .into(),
+        TextBlock::new()
+            .text(detail_text)
+            .font_size(12.0)
+            .foreground(c.muted_text)
+            .text_wrapping(TextWrapping::Wrap)
+            .into(),
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children(actions)
+            .into(),
+    ];
+
+    if show_startup_toggle {
+        body.push(
+            setting_row(
+                "Check for updates automatically on launch",
+                "Checks GitHub Releases quietly in the background when Flow Mapper opens",
+                ToggleSwitch::new()
+                    .is_on(app.settings.auto_check_updates)
+                    .on_toggled(ctx.callback(Message::SetAutoCheckUpdates)),
+                c,
+            )
+            .into(),
+        );
+    }
+
+    card(StackPanel::new().spacing(10.0).children(body))
+}
+
+// =========================================================================
+// ABOUT PAGE
+// =========================================================================
+
+pub fn build_about_page(
+    app: &ApplicationState,
+    update_status: &UpdateStatus,
+    c: UiColors,
+    ctx: &mut ViewContext<FlowMapperApp>,
+) -> View {
+    let hero_card = card(
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(16.0)
+            .children((
+                Border::new()
+                    .width(56.0)
+                    .height(56.0)
+                    .corner_radius(12.0)
+                    .background(c.subtle_bg)
+                    .border_brush(c.border)
+                    .border_thickness(1.0)
+                    .padding(6.0)
+                    .grid_column(0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        Image::new()
+                            .source_data(EncodedImage::from_static(crate::ui::palette::APP_ICON_PNG))
+                            .width(44.0)
+                            .height(44.0),
+                    ),
+                StackPanel::new()
+                    .spacing(4.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1)
+                    .children((
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(10.0)
+                            .children((
+                                TextBlock::new()
+                                    .text("Flow Mapper")
+                                    .font_size(20.0)
+                                    .font_weight(FontWeight::BOLD),
+                                pill(
+                                    format!("v{APP_VERSION}"),
+                                    c.accent_soft,
+                                    c.accent,
+                                    c.accent,
+                                ),
+                            )),
+                        TextBlock::new()
+                            .text("Native Windows 11 WinUI 3 controller-to-mouse/keyboard mapper with a controller-navigable On-Screen Keyboard, shortcut chords, game auto-pause, and GitHub update checking.")
+                            .font_size(12.5)
+                            .foreground(c.muted_text)
+                            .text_wrapping(TextWrapping::Wrap),
+                    )),
+            )),
+    );
+
+    let updates_card = build_updates_card(app, update_status, true, c, ctx);
+
+    let links_card = card(
+        StackPanel::new().spacing(10.0).children((
+            section_header(
+                "GitHub & Links",
+                "Source code, latest installer releases, and issue tracking",
+                c,
+            ),
+            link_row(
+                "GitHub Repository",
+                GITHUB_REPO_URL,
+                "Open Repo",
+                c,
+                ctx.message(Message::OpenUrl(GITHUB_REPO_URL.to_string())),
+            ),
+            link_row(
+                "Releases & Downloads",
+                GITHUB_RELEASES_URL,
+                "View Releases",
+                c,
+                ctx.message(Message::OpenUrl(GITHUB_RELEASES_URL.to_string())),
+            ),
+            link_row(
+                "Report a Bug or Request a Feature",
+                GITHUB_ISSUES_URL,
+                "Open Issues",
+                c,
+                ctx.message(Message::OpenUrl(GITHUB_ISSUES_URL.to_string())),
+            ),
+        )),
+    );
+
+    let kb_ref_card = card(
+        StackPanel::new().spacing(8.0).children((
+            section_header(
+                "Controller Keyboard Shortcuts",
+                "Active automatically whenever the On-Screen Keyboard is open",
+                c,
+            ),
+            cap_row("D-Pad Up / Down / Left / Right", "Navigate & select keyboard buttons", c.accent),
+            cap_row("A Button", "Type / press selected button", c.accent),
+            cap_row("B Button", "Backspace (hold to repeat)", c.accent),
+            cap_row("LT (Left Trigger)", "Hold for Shift (uppercase & symbols)", c.accent),
+            cap_row("Y Button", "Enter", c.accent),
+            cap_row("LT + Y", "Dismiss keyboard", c.warning),
+            cap_row("Back + Y", "Toggle keyboard on / off", c.success),
+        )),
+    );
+
+    StackPanel::new()
+        .spacing(12.0)
+        .children((hero_card, updates_card, links_card, kb_ref_card))
+        .into()
+}
+
+fn link_row(
+    title: &str,
+    url: &str,
+    btn_label: &str,
+    c: UiColors,
+    on_click: Callback<()>,
+) -> Border {
+    Border::new()
+        .background(c.subtle_bg)
+        .border_brush(c.border)
+        .border_thickness(1.0)
+        .corner_radius(6.0)
+        .padding(Thickness::xy(12.0, 8.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(12.0)
+                .children((
+                    StackPanel::new()
+                        .spacing(1.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(0)
+                        .children((
+                            TextBlock::new()
+                                .text(title)
+                                .font_size(12.5)
+                                .font_weight(FontWeight::SEMI_BOLD),
+                            TextBlock::new()
+                                .text(url)
+                                .font_family("Consolas")
+                                .font_size(11.0)
+                                .foreground(c.accent),
+                        )),
+                    Button::new()
+                        .grid_column(1)
+                        .content(btn_label)
+                        .on_click(on_click),
+                )),
+        )
 }
 
 fn setting_row(title: &str, description: &str, control: impl Into<View>, c: UiColors) -> Border {

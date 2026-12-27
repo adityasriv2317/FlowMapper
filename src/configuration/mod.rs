@@ -76,6 +76,8 @@ impl ThemeMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
+    pub settings_version: u32,
+    #[serde(default)]
     pub theme: ThemeMode,
     #[serde(default)]
     pub start_paused: bool,
@@ -99,6 +101,10 @@ pub struct AppSettings {
     pub auto_pause_for_games: bool,
     #[serde(default)]
     pub game_rules: Vec<GameRule>,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray_on_close: bool,
 }
 
 fn default_polling_rate_hz() -> u32 {
@@ -116,6 +122,7 @@ fn default_true() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            settings_version: 1,
             theme: ThemeMode::System,
             start_paused: false,
             polling_rate_hz: default_polling_rate_hz(),
@@ -123,11 +130,13 @@ impl Default for AppSettings {
             confirm_clear: true,
             log_verbose: false,
             auto_osk_enabled: true,
-            osk_kind: OskKeyboardKind::TouchKeyboard,
+            osk_kind: OskKeyboardKind::ControllerKeyboard,
             auto_osk_hide_on_blur: false,
             osk_ignore_self: false,
             auto_pause_for_games: true,
             game_rules: Vec::new(),
+            auto_check_updates: true,
+            minimize_to_tray_on_close: true,
         }
     }
 }
@@ -156,6 +165,14 @@ impl AppSettings {
     }
 
     pub fn validate(&mut self) {
+        // One-time upgrade from v0.3 settings: switch old default TouchKeyboard to the
+        // new built-in controller-navigable keyboard so typing works out of the box.
+        if self.settings_version < 1 {
+            if self.osk_kind == OskKeyboardKind::TouchKeyboard {
+                self.osk_kind = OskKeyboardKind::ControllerKeyboard;
+            }
+            self.settings_version = 1;
+        }
         if !Self::POLLING_OPTIONS.contains(&self.polling_rate_hz) {
             self.polling_rate_hz = 250;
         }
@@ -544,5 +561,12 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let err = AppConfig::from_json_str(&json).unwrap_err();
         assert!(matches!(err, ConfigError::UnsupportedVersion { .. }));
+    }
+
+    #[test]
+    fn app_settings_defaults_minimize_to_tray_on_close_true() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(s.minimize_to_tray_on_close);
+        assert!(AppSettings::default().minimize_to_tray_on_close);
     }
 }

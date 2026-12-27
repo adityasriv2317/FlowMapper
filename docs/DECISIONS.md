@@ -35,3 +35,17 @@
 - **Date:** 2026-12-25
 - **Status:** Accepted
 - **Decision:** Track all held synthetic inputs and release cleanly on disconnect, pause, config swap, or shutdown. Intentionally does not elevate to Administrator.
+
+## ADR-006: Persistent System Tray Shell & Startup Minimization
+
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Decision:** Host `ControllerService` and shared application state inside a `windows_reactor::Application` root (`FlowMapperShell`) declaring both the reopenable main window and a `NotifyIcon` tray icon with context menu. Register Windows startup with `--minimized` (upgrading legacy Run entries automatically) so sign-in launches go directly to the system tray. Respect `AppSettings::minimize_to_tray_on_close` when the main window is dropped.
+- **Consequences:** Closing the window to tray drops the 30 Hz UI tick timer completely (zero UI CPU while backgrounded) while keeping XInput polling, chords, game auto-pause, and OSK active.
+
+## ADR-007: Non-Activating Mouse Draggable & Clickable Controller Keyboard
+
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Decision:** Handle dragging and key clicks manually in `ControllerKeyboardWindow` using `WM_NCHITTEST -> HTCLIENT`, `SetCapture` / `ReleaseCapture`, `GetCursorPos`, and `SetWindowPos(..., SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)` instead of `HTCAPTION`, remembering the user's dragged position clamped to the virtual screen bounds.
+- **Consequences:** Dragging works reliably on `WS_EX_NOACTIVATE | WS_POPUP` windows from the header bar, padding, gaps, or after exceeding a 6 px drag threshold on a key; hover/press feedback and a clickable header `✕` close button work smoothly without ever stealing keyboard focus from the target text box.

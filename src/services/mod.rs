@@ -12,16 +12,150 @@ use crate::controller::{
     ControllerState, DeviceInfo, PointerSettings, StickId, StickMode,
 };
 use crate::game_guard::{find_active_game, running_process_names, GameGuardSnapshot, GameRule};
-use crate::input_output::InputOutputService;
+use crate::input_output::{tap_key, InputOutputService};
 use crate::mapping::{
-    stick_to_arrow_keys, ButtonCombo, DigitalOutput, MappingEvaluator, MouseButton, OneShotAction,
-    OutputAction, SystemAction,
+    stick_to_arrow_keys, ButtonCombo, DigitalOutput, KeyCode, MappingEvaluator, MouseButton,
+    OneShotAction, OutputAction, SystemAction,
 };
-use crate::osk::{OskConfig, OskKeyboardKind, OskService, OskSnapshot};
+use crate::osk::{NavDirection, OskConfig, OskKeyboardKind, OskService, OskSnapshot};
 
 const DEVICE_ENUM_INTERVAL: Duration = Duration::from_secs(1);
 const GAME_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 const MAX_ACTIVITY_EVENTS: usize = 24;
+const KB_REPEAT_INITIAL: Duration = Duration::from_millis(320);
+const KB_DPAD_REPEAT_INTERVAL: Duration = Duration::from_millis(95);
+const KB_BACKSPACE_REPEAT_INTERVAL: Duration = Duration::from_millis(75);
+
+#[derive(Debug, Default)]
+struct RepeatTimer {
+    active_control: Option<ControlId>,
+    next_fire: Option<Instant>,
+}
+
+impl RepeatTimer {
+    fn reset(&mut self) {
+        self.active_control = None;
+        self.next_fire = None;
+    }
+
+    /// Returns `Some(control)` on initial press edge and periodically while held.
+    fn update(
+        &mut self,
+        current: Option<ControlId>,
+        now: Instant,
+        initial_delay: Duration,
+        repeat_interval: Duration,
+    ) -> Option<ControlId> {
+        match (current, self.active_control) {
+            (None, _) => {
+                self.reset();
+                None
+            }
+            (Some(c), Some(prev)) if c == prev => {
+                if let Some(fire_at) = self.next_fire {
+                    if now >= fire_at {
+                        self.next_fire = Some(now + repeat_interval);
+                        return Some(c);
+                    }
+                }
+                None
+            }
+            (Some(c), _) => {
+                self.active_control = Some(c);
+                self.next_fire = Some(now + initial_delay);
+                Some(c)
+            }
+        }
+    }
+}
+
+/// Evaluate keyboard typing-mode actions deterministically.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct KeyboardStep {
+    dismiss: bool,
+    navigate: Option<NavDirection>,
+    select: bool,
+    backspace: bool,
+    enter: bool,
+    shift_held: bool,
+}
+
+fn active_dpad_dir(pressed: &BTreeSet<ControlId>) -> Option<(ControlId, NavDirection)> {
+    if pressed.contains(&ControlId::DPadUp) {
+        Some((ControlId::DPadUp, NavDirection::Up))
+    } else if pressed.contains(&ControlId::DPadDown) {
+        Some((ControlId::DPadDown, NavDirection::Down))
+    } else if pressed.contains(&ControlId::DPadLeft) {
+        Some((ControlId::DPadLeft, NavDirection::Left))
+    } else if pressed.contains(&ControlId::DPadRight) {
+        Some((ControlId::DPadRight, NavDirection::Right))
+    } else {
+        None
+    }
+}
+
+fn evaluate_keyboard_step(
+    prev_pressed: &BTreeSet<ControlId>,
+    curr_pressed: &BTreeSet<ControlId>,
+    dpad_repeat: &mut RepeatTimer,
+    bs_repeat: &mut RepeatTimer,
+    now: Instant,
+) -> KeyboardStep {
+    let lt_held = curr_pressed.contains(&ControlId::LT);
+    let y_held = curr_pressed.contains(&ControlId::FaceY);
+    let lt_just = lt_held && !prev_pressed.contains(&ControlId::LT);
+    let y_just = y_held && !prev_pressed.contains(&ControlId::FaceY);
+
+    // Highest priority: LT + Y dismisses the keyboard without firing Enter or Shift.
+    // Also honor Back + Y to dismiss if that's the user's toggle-OSK chord.
+    let back_y_dismiss =
+        curr_pressed.contains(&ControlId::Back) && y_held && (y_just || !prev_pressed.contains(&ControlId::Back));
+    if (lt_held && y_held && (lt_just || y_just)) || back_y_dismiss {
+        dpad_repeat.reset();
+        bs_repeat.reset();
+        return KeyboardStep {
+            dismiss: true,
+            ..Default::default()
+        };
+    }
+
+    let dpad = active_dpad_dir(curr_pressed);
+    let fired_dpad = dpad_repeat.update(
+        dpad.map(|(c, _)| c),
+        now,
+        KB_REPEAT_INITIAL,
+        KB_DPAD_REPEAT_INTERVAL,
+    );
+    let navigate = fired_dpad.and_then(|fired| match fired {
+        ControlId::DPadUp => Some(NavDirection::Up),
+        ControlId::DPadDown => Some(NavDirection::Down),
+        ControlId::DPadLeft => Some(NavDirection::Left),
+        ControlId::DPadRight => Some(NavDirection::Right),
+        _ => None,
+    });
+
+    let b_held = curr_pressed.contains(&ControlId::FaceB);
+    let backspace = bs_repeat
+        .update(
+            b_held.then_some(ControlId::FaceB),
+            now,
+            KB_REPEAT_INITIAL,
+            KB_BACKSPACE_REPEAT_INTERVAL,
+        )
+        .is_some();
+
+    let select = curr_pressed.contains(&ControlId::FaceA) && !prev_pressed.contains(&ControlId::FaceA);
+    let enter = y_just && !lt_held;
+
+    KeyboardStep {
+        dismiss: false,
+        navigate,
+        select,
+        backspace,
+        enter,
+        shift_held: lt_held,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct EngineConfig {
@@ -214,6 +348,10 @@ impl ControllerService {
         self.osk.update_config(cfg);
     }
 
+    pub fn set_osk_dark_theme(&self, dark: bool) {
+        self.osk.set_dark_theme(dark);
+    }
+
     pub fn toggle_osk(&self) {
         self.osk.toggle_keyboard();
     }
@@ -352,6 +490,11 @@ fn run_worker_loop(
     let mut measured_hz: u32 = polling_rate_hz.load(Ordering::Acquire);
     let mut active_combos: Vec<String> = Vec::new();
     let mut paused_by_game: Option<String> = None;
+    let mut was_kb_active = false;
+    let mut kb_dismiss_latch = false;
+    let mut kb_dpad_repeat = RepeatTimer::default();
+    let mut kb_bs_repeat = RepeatTimer::default();
+    let mut ext_shift_held = false;
 
     push_event(&mut events, start_time, "SYS", "Flow Mapper engine started".to_string());
 
@@ -542,106 +685,264 @@ fn run_worker_loop(
         was_effective_enabled = effective_enabled;
 
         if connected && effective_enabled {
-            let mut arrow_keys = Vec::new();
-            let left_filtered = apply_radial_dead_zones(
-                state.left_stick,
-                cfg.pointer.dead_zone,
-                cfg.pointer.outer_dead_zone,
-            );
-            let right_filtered = apply_radial_dead_zones(
-                state.right_stick,
-                cfg.pointer.dead_zone,
-                cfg.pointer.outer_dead_zone,
-            );
+            let kb_active = osk.is_typing_mode_active();
+            let kb_kind = osk.current_kind();
 
-            arrow_keys.extend(stick_to_arrow_keys(
-                StickId::Left,
-                cfg.left_stick_mode,
-                left_filtered.x,
-                left_filtered.y,
-                0.35,
-            ));
-            arrow_keys.extend(stick_to_arrow_keys(
-                StickId::Right,
-                cfg.right_stick_mode,
-                right_filtered.x,
-                right_filtered.y,
-                0.35,
-            ));
-
-            let diff = evaluator.evaluate(&state.pressed_buttons, &cfg.mappings, &cfg.combos, &arrow_keys);
-            active_combos = diff.active_combos;
-
-            for item in diff.release {
-                output.release(item);
-            }
-            for item in diff.press {
-                output.press(item);
-                if item == DigitalOutput::Mouse(MouseButton::Left) {
-                    osk.notify_pointer_click();
+            if kb_active {
+                if !was_kb_active {
+                    let _ = evaluator.release_all();
+                    output.release_all();
+                    active_combos.clear();
+                    kb_dpad_repeat.reset();
+                    kb_bs_repeat.reset();
+                    ext_shift_held = false;
+                    push_event(
+                        &mut events,
+                        start_time,
+                        "OSK",
+                        "Typing mode active (D-Pad/A/B/LT/Y/LT+Y)".to_string(),
+                    );
                 }
-                push_event(&mut events, start_time, "OUT", item.display_name());
-            }
 
-            for one_shot in diff.one_shots {
-                match one_shot {
-                    OneShotAction::KeyCombo { modifiers, key } => {
-                        output.send_key_combo(modifiers, key);
-                        push_event(
-                            &mut events,
-                            start_time,
-                            "COMBO",
-                            format!("{}{}", modifiers.format_prefix(), key.display_name()),
-                        );
+                let step = evaluate_keyboard_step(
+                    &prev_pressed,
+                    &state.pressed_buttons,
+                    &mut kb_dpad_repeat,
+                    &mut kb_bs_repeat,
+                    now,
+                );
+
+                if step.dismiss {
+                    osk.kb_set_shift(false);
+                    if ext_shift_held {
+                        output.release(DigitalOutput::Key(KeyCode::Shift));
+                        ext_shift_held = false;
                     }
-                    OneShotAction::SystemAction(action) => match action {
-                        SystemAction::ToggleOnScreenKeyboard => {
-                            osk.toggle_keyboard();
-                            push_event(&mut events, start_time, "OSK", "Toggled on-screen keyboard".to_string());
+                    osk.dismiss_keyboard();
+                    kb_dismiss_latch = true;
+                    was_kb_active = false;
+                    push_event(
+                        &mut events,
+                        start_time,
+                        "OSK",
+                        "Keyboard dismissed (LT + Y)".to_string(),
+                    );
+                } else {
+                    if kb_kind == OskKeyboardKind::ControllerKeyboard {
+                        osk.kb_set_shift(step.shift_held);
+                    } else if step.shift_held != ext_shift_held {
+                        if step.shift_held {
+                            output.press(DigitalOutput::Key(KeyCode::Shift));
+                        } else {
+                            output.release(DigitalOutput::Key(KeyCode::Shift));
                         }
-                        SystemAction::ToggleMappingPause => {}
-                        other => {
-                            let _ = output.execute_system_action(other);
-                            push_event(&mut events, start_time, "COMBO", other.short_label().to_string());
+                        ext_shift_held = step.shift_held;
+                    }
+
+                    if let Some(dir) = step.navigate {
+                        if kb_kind == OskKeyboardKind::ControllerKeyboard {
+                            osk.kb_navigate(dir);
+                        } else {
+                            let arrow = match dir {
+                                NavDirection::Up => KeyCode::Up,
+                                NavDirection::Down => KeyCode::Down,
+                                NavDirection::Left => KeyCode::Left,
+                                NavDirection::Right => KeyCode::Right,
+                            };
+                            tap_key(arrow);
                         }
-                    },
+                    }
+
+                    if step.select {
+                        if kb_kind == OskKeyboardKind::ControllerKeyboard {
+                            osk.kb_press_selected();
+                        } else {
+                            tap_key(KeyCode::Enter);
+                        }
+                    }
+
+                    if step.backspace {
+                        tap_key(KeyCode::Backspace);
+                    }
+
+                    if step.enter {
+                        tap_key(KeyCode::Enter);
+                    }
+
+                    was_kb_active = true;
+                }
+
+                // Keep pointer movement available on sticks configured as Pointer so users can
+                // click another text field without dismissing the keyboard first.
+                let mut vx = 0.0f32;
+                let mut vy = 0.0f32;
+                if cfg.left_stick_mode == StickMode::Pointer {
+                    let (lx, ly) = compute_pointer_velocity(state.left_stick, cfg.pointer);
+                    vx += lx;
+                    vy += ly;
+                }
+                if cfg.right_stick_mode == StickMode::Pointer {
+                    let (rx, ry) = compute_pointer_velocity(state.right_stick, cfg.pointer);
+                    vx += rx;
+                    vy += ry;
+                }
+                if vx != 0.0 || vy != 0.0 {
+                    output.move_pointer(vx * dt, vy * dt);
+                }
+
+                // Allow mouse click on L3/R3? No; suppress normal digital mappings during typing mode.
+                active_combos = vec!["Typing Mode (LT+Y dismiss)".to_string()];
+            } else {
+                if was_kb_active {
+                    osk.kb_set_shift(false);
+                    if ext_shift_held {
+                        output.release(DigitalOutput::Key(KeyCode::Shift));
+                        ext_shift_held = false;
+                    }
+                    kb_dpad_repeat.reset();
+                    kb_bs_repeat.reset();
+                    was_kb_active = false;
+                }
+
+                // After LT + Y dismisses the keyboard, suppress LT and Y until both are released
+                // so no stray scroll-down or Space key fires right after dismissal.
+                let effective_pressed = if kb_dismiss_latch {
+                    if !state.pressed_buttons.contains(&ControlId::LT)
+                        && !state.pressed_buttons.contains(&ControlId::FaceY)
+                    {
+                        kb_dismiss_latch = false;
+                        state.pressed_buttons.clone()
+                    } else {
+                        let mut filtered = state.pressed_buttons.clone();
+                        filtered.remove(&ControlId::LT);
+                        filtered.remove(&ControlId::FaceY);
+                        filtered
+                    }
+                } else {
+                    state.pressed_buttons.clone()
+                };
+
+                let mut arrow_keys = Vec::new();
+                let left_filtered = apply_radial_dead_zones(
+                    state.left_stick,
+                    cfg.pointer.dead_zone,
+                    cfg.pointer.outer_dead_zone,
+                );
+                let right_filtered = apply_radial_dead_zones(
+                    state.right_stick,
+                    cfg.pointer.dead_zone,
+                    cfg.pointer.outer_dead_zone,
+                );
+
+                arrow_keys.extend(stick_to_arrow_keys(
+                    StickId::Left,
+                    cfg.left_stick_mode,
+                    left_filtered.x,
+                    left_filtered.y,
+                    0.35,
+                ));
+                arrow_keys.extend(stick_to_arrow_keys(
+                    StickId::Right,
+                    cfg.right_stick_mode,
+                    right_filtered.x,
+                    right_filtered.y,
+                    0.35,
+                ));
+
+                let diff =
+                    evaluator.evaluate(&effective_pressed, &cfg.mappings, &cfg.combos, &arrow_keys);
+                active_combos = diff.active_combos;
+
+                for item in diff.release {
+                    output.release(item);
+                }
+                for item in diff.press {
+                    output.press(item);
+                    if item == DigitalOutput::Mouse(MouseButton::Left) {
+                        osk.notify_pointer_click();
+                    }
+                    push_event(&mut events, start_time, "OUT", item.display_name());
+                }
+
+                for one_shot in diff.one_shots {
+                    match one_shot {
+                        OneShotAction::KeyCombo { modifiers, key } => {
+                            output.send_key_combo(modifiers, key);
+                            push_event(
+                                &mut events,
+                                start_time,
+                                "COMBO",
+                                format!("{}{}", modifiers.format_prefix(), key.display_name()),
+                            );
+                        }
+                        OneShotAction::SystemAction(action) => match action {
+                            SystemAction::ToggleOnScreenKeyboard => {
+                                osk.toggle_keyboard();
+                                push_event(
+                                    &mut events,
+                                    start_time,
+                                    "OSK",
+                                    "Toggled on-screen keyboard".to_string(),
+                                );
+                            }
+                            SystemAction::ToggleMappingPause => {}
+                            other => {
+                                let _ = output.execute_system_action(other);
+                                push_event(
+                                    &mut events,
+                                    start_time,
+                                    "COMBO",
+                                    other.short_label().to_string(),
+                                );
+                            }
+                        },
+                    }
+                }
+
+                let scroll_speed = cfg.pointer.scroll_speed;
+                for dir in diff.active_scrolls {
+                    output.scroll_direction_step(dir, scroll_speed * 0.75 * dt);
+                }
+
+                let mut vx = 0.0f32;
+                let mut vy = 0.0f32;
+                if cfg.left_stick_mode == StickMode::Pointer {
+                    let (lx, ly) = compute_pointer_velocity(state.left_stick, cfg.pointer);
+                    vx += lx;
+                    vy += ly;
+                }
+                if cfg.right_stick_mode == StickMode::Pointer {
+                    let (rx, ry) = compute_pointer_velocity(state.right_stick, cfg.pointer);
+                    vx += rx;
+                    vy += ry;
+                }
+                if vx != 0.0 || vy != 0.0 {
+                    output.move_pointer(vx * dt, vy * dt);
+                }
+
+                let mut sx = 0.0f32;
+                let mut sy = 0.0f32;
+                if cfg.left_stick_mode == StickMode::Scroll {
+                    sx += left_filtered.x * scroll_speed;
+                    sy += left_filtered.y * scroll_speed;
+                }
+                if cfg.right_stick_mode == StickMode::Scroll {
+                    sx += right_filtered.x * scroll_speed;
+                    sy += right_filtered.y * scroll_speed;
+                }
+                if sx != 0.0 || sy != 0.0 {
+                    output.scroll(sx * dt, sy * dt);
                 }
             }
-
-            let scroll_speed = cfg.pointer.scroll_speed;
-            for dir in diff.active_scrolls {
-                output.scroll_direction_step(dir, scroll_speed * 0.75 * dt);
+        } else if was_kb_active {
+            osk.kb_set_shift(false);
+            if ext_shift_held {
+                output.release(DigitalOutput::Key(KeyCode::Shift));
+                ext_shift_held = false;
             }
-
-            let mut vx = 0.0f32;
-            let mut vy = 0.0f32;
-            if cfg.left_stick_mode == StickMode::Pointer {
-                let (lx, ly) = compute_pointer_velocity(state.left_stick, cfg.pointer);
-                vx += lx;
-                vy += ly;
-            }
-            if cfg.right_stick_mode == StickMode::Pointer {
-                let (rx, ry) = compute_pointer_velocity(state.right_stick, cfg.pointer);
-                vx += rx;
-                vy += ry;
-            }
-            if vx != 0.0 || vy != 0.0 {
-                output.move_pointer(vx * dt, vy * dt);
-            }
-
-            let mut sx = 0.0f32;
-            let mut sy = 0.0f32;
-            if cfg.left_stick_mode == StickMode::Scroll {
-                sx += left_filtered.x * scroll_speed;
-                sy += left_filtered.y * scroll_speed;
-            }
-            if cfg.right_stick_mode == StickMode::Scroll {
-                sx += right_filtered.x * scroll_speed;
-                sy += right_filtered.y * scroll_speed;
-            }
-            if sx != 0.0 || sy != 0.0 {
-                output.scroll(sx * dt, sy * dt);
-            }
+            kb_dpad_repeat.reset();
+            kb_bs_repeat.reset();
+            was_kb_active = false;
         }
 
         prev_pressed = state.pressed_buttons;
@@ -668,4 +969,106 @@ fn run_worker_loop(
     }
     let _ = evaluator.release_all();
     output.release_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[ControlId]) -> BTreeSet<ControlId> {
+        items.iter().copied().collect()
+    }
+
+    #[test]
+    fn lt_plus_y_dismisses_without_enter_or_shift() {
+        let mut dpad = RepeatTimer::default();
+        let mut bs = RepeatTimer::default();
+        let now = Instant::now();
+
+        let step = evaluate_keyboard_step(
+            &set(&[ControlId::LT]),
+            &set(&[ControlId::LT, ControlId::FaceY]),
+            &mut dpad,
+            &mut bs,
+            now,
+        );
+        assert!(step.dismiss);
+        assert!(!step.enter);
+        assert!(!step.shift_held);
+    }
+
+    #[test]
+    fn y_sends_enter_only_on_press_edge_without_lt() {
+        let mut dpad = RepeatTimer::default();
+        let mut bs = RepeatTimer::default();
+        let now = Instant::now();
+
+        let s1 = evaluate_keyboard_step(&set(&[]), &set(&[ControlId::FaceY]), &mut dpad, &mut bs, now);
+        assert!(s1.enter);
+        assert!(!s1.dismiss);
+
+        let s2 = evaluate_keyboard_step(
+            &set(&[ControlId::FaceY]),
+            &set(&[ControlId::FaceY]),
+            &mut dpad,
+            &mut bs,
+            now + Duration::from_millis(50),
+        );
+        assert!(!s2.enter);
+    }
+
+    #[test]
+    fn dpad_and_backspace_repeat_cleanly() {
+        let mut dpad = RepeatTimer::default();
+        let mut bs = RepeatTimer::default();
+        let t0 = Instant::now();
+
+        let s1 = evaluate_keyboard_step(
+            &set(&[]),
+            &set(&[ControlId::DPadRight, ControlId::FaceB]),
+            &mut dpad,
+            &mut bs,
+            t0,
+        );
+        assert_eq!(s1.navigate, Some(NavDirection::Right));
+        assert!(s1.backspace);
+
+        let s2 = evaluate_keyboard_step(
+            &set(&[ControlId::DPadRight, ControlId::FaceB]),
+            &set(&[ControlId::DPadRight, ControlId::FaceB]),
+            &mut dpad,
+            &mut bs,
+            t0 + Duration::from_millis(100),
+        );
+        assert_eq!(s2.navigate, None);
+        assert!(!s2.backspace);
+
+        let s3 = evaluate_keyboard_step(
+            &set(&[ControlId::DPadRight, ControlId::FaceB]),
+            &set(&[ControlId::DPadRight, ControlId::FaceB]),
+            &mut dpad,
+            &mut bs,
+            t0 + Duration::from_millis(330),
+        );
+        assert_eq!(s3.navigate, Some(NavDirection::Right));
+        assert!(s3.backspace);
+    }
+
+    #[test]
+    fn a_selects_and_lt_holds_shift() {
+        let mut dpad = RepeatTimer::default();
+        let mut bs = RepeatTimer::default();
+        let now = Instant::now();
+
+        let step = evaluate_keyboard_step(
+            &set(&[ControlId::LT]),
+            &set(&[ControlId::LT, ControlId::FaceA]),
+            &mut dpad,
+            &mut bs,
+            now,
+        );
+        assert!(step.select);
+        assert!(step.shift_held);
+        assert!(!step.dismiss);
+    }
 }

@@ -1,9 +1,11 @@
+pub mod keyboard_window;
+
 use std::ffi::c_void;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -22,6 +24,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetDesktopWindow, PostMessageW, SW_SHOWNORMAL, WM_SYSCOMMAND,
 };
+
+pub use keyboard_window::{ControllerKeyboardWindow, NavDirection};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 const SC_CLOSE: usize = 0xF060;
 const CLSID_UI_HOST_NO_LAUNCH: GUID = GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
@@ -66,40 +77,52 @@ impl TipInvocation {
     }
 }
 
-/// Which Windows on-screen keyboard to launch/toggle.
+/// Which on-screen keyboard to launch/toggle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OskKeyboardKind {
     #[default]
+    ControllerKeyboard,
     TouchKeyboard,
     ClassicOsk,
 }
 
 impl OskKeyboardKind {
     pub const ALL: &'static [OskKeyboardKind] = &[
+        OskKeyboardKind::ControllerKeyboard,
         OskKeyboardKind::TouchKeyboard,
         OskKeyboardKind::ClassicOsk,
     ];
 
     pub fn display_name(self) -> &'static str {
         match self {
+            OskKeyboardKind::ControllerKeyboard => "Flow Mapper Controller Keyboard (Recommended)",
             OskKeyboardKind::TouchKeyboard => "Windows Touch Keyboard (TabTip)",
             OskKeyboardKind::ClassicOsk => "Classic On-Screen Keyboard (osk.exe)",
         }
     }
 
+    pub fn short_name(self) -> &'static str {
+        match self {
+            OskKeyboardKind::ControllerKeyboard => "Controller Keyboard",
+            OskKeyboardKind::TouchKeyboard => "Touch Keyboard",
+            OskKeyboardKind::ClassicOsk => "Classic OSK",
+        }
+    }
+
     pub fn to_u8(self) -> u8 {
         match self {
-            OskKeyboardKind::TouchKeyboard => 0,
-            OskKeyboardKind::ClassicOsk => 1,
+            OskKeyboardKind::ControllerKeyboard => 0,
+            OskKeyboardKind::TouchKeyboard => 1,
+            OskKeyboardKind::ClassicOsk => 2,
         }
     }
 
     pub fn from_u8(v: u8) -> Self {
-        if v == 1 {
-            OskKeyboardKind::ClassicOsk
-        } else {
-            OskKeyboardKind::TouchKeyboard
+        match v {
+            1 => OskKeyboardKind::TouchKeyboard,
+            2 => OskKeyboardKind::ClassicOsk,
+            _ => OskKeyboardKind::ControllerKeyboard,
         }
     }
 }
@@ -112,6 +135,7 @@ pub struct OskSnapshot {
     pub focused_control_type: String,
     pub focused_name: String,
     pub keyboard_requested: bool,
+    pub typing_mode_active: bool,
     pub last_event: String,
 }
 
@@ -119,11 +143,12 @@ impl Default for OskSnapshot {
     fn default() -> Self {
         Self {
             auto_enabled: true,
-            kind: OskKeyboardKind::TouchKeyboard,
+            kind: OskKeyboardKind::ControllerKeyboard,
             focused_is_editable: false,
             focused_control_type: "Unknown".to_string(),
             focused_name: String::new(),
             keyboard_requested: false,
+            typing_mode_active: false,
             last_event: "Idle — waiting for a text field".to_string(),
         }
     }
@@ -141,7 +166,7 @@ impl Default for OskConfig {
     fn default() -> Self {
         Self {
             auto_enabled: true,
-            kind: OskKeyboardKind::TouchKeyboard,
+            kind: OskKeyboardKind::ControllerKeyboard,
             hide_on_blur: false,
             ignore_self: false,
         }
@@ -149,7 +174,7 @@ impl Default for OskConfig {
 }
 
 /// Background service that monitors Windows UI Automation focus changes and automatically
-/// opens the On-Screen Keyboard / Touch Keyboard whenever a text field is focused.
+/// opens the On-Screen Keyboard whenever a text field is focused.
 pub struct OskService {
     stop_flag: Arc<AtomicBool>,
     auto_enabled: Arc<AtomicBool>,
@@ -157,6 +182,8 @@ pub struct OskService {
     ignore_self: Arc<AtomicBool>,
     kind: Arc<AtomicU8>,
     click_hint: Arc<AtomicBool>,
+    last_dismiss_ms: Arc<AtomicU64>,
+    keyboard_window: Arc<ControllerKeyboardWindow>,
     snapshot: Arc<Mutex<OskSnapshot>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -169,10 +196,22 @@ impl OskService {
         let ignore_self = Arc::new(AtomicBool::new(initial.ignore_self));
         let kind = Arc::new(AtomicU8::new(initial.kind.to_u8()));
         let click_hint = Arc::new(AtomicBool::new(false));
+        let last_dismiss_ms = Arc::new(AtomicU64::new(0));
         let snapshot = Arc::new(Mutex::new(OskSnapshot {
             auto_enabled: initial.auto_enabled,
             kind: initial.kind,
             ..Default::default()
+        }));
+
+        let dismiss_ts = Arc::clone(&last_dismiss_ms);
+        let dismiss_snap = Arc::clone(&snapshot);
+        let keyboard_window = Arc::new(ControllerKeyboardWindow::start(move || {
+            dismiss_ts.store(now_epoch_ms(), Ordering::Release);
+            if let Ok(mut snap) = dismiss_snap.lock() {
+                snap.keyboard_requested = false;
+                snap.typing_mode_active = false;
+                snap.last_event = "Keyboard dismissed".to_string();
+            }
         }));
 
         let w_stop = Arc::clone(&stop_flag);
@@ -181,12 +220,16 @@ impl OskService {
         let w_self = Arc::clone(&ignore_self);
         let w_kind = Arc::clone(&kind);
         let w_click = Arc::clone(&click_hint);
+        let w_dismiss = Arc::clone(&last_dismiss_ms);
+        let w_kb = Arc::clone(&keyboard_window);
         let w_snap = Arc::clone(&snapshot);
 
         let worker = thread::Builder::new()
-            .name("inputbeams-osk".to_string())
+            .name("flow-mapper-osk".to_string())
             .spawn(move || {
-                run_osk_loop(w_stop, w_auto, w_hide, w_self, w_kind, w_click, w_snap);
+                run_osk_loop(
+                    w_stop, w_auto, w_hide, w_self, w_kind, w_click, w_dismiss, w_kb, w_snap,
+                );
             })
             .expect("failed to spawn OSK monitor thread");
 
@@ -198,12 +241,18 @@ impl OskService {
             ignore_self,
             kind,
             click_hint,
+            last_dismiss_ms,
+            keyboard_window,
             snapshot,
             worker: Some(worker),
         }
     }
 
     pub fn update_config(&self, cfg: OskConfig) {
+        let prev_kind = self.current_kind();
+        if prev_kind != cfg.kind && prev_kind == OskKeyboardKind::ControllerKeyboard {
+            self.keyboard_window.hide();
+        }
         self.auto_enabled.store(cfg.auto_enabled, Ordering::Release);
         self.hide_on_blur.store(cfg.hide_on_blur, Ordering::Release);
         self.ignore_self.store(cfg.ignore_self, Ordering::Release);
@@ -218,6 +267,35 @@ impl OskService {
         OskKeyboardKind::from_u8(self.kind.load(Ordering::Acquire))
     }
 
+    pub fn set_dark_theme(&self, dark: bool) {
+        self.keyboard_window.set_dark_theme(dark);
+    }
+
+    /// True when the active keyboard is currently open and controller typing mode should handle input.
+    pub fn is_typing_mode_active(&self) -> bool {
+        match self.current_kind() {
+            OskKeyboardKind::ControllerKeyboard => self.keyboard_window.is_visible(),
+            OskKeyboardKind::TouchKeyboard | OskKeyboardKind::ClassicOsk => {
+                self.snapshot
+                    .lock()
+                    .map(|s| s.keyboard_requested)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    pub fn kb_navigate(&self, dir: NavDirection) {
+        self.keyboard_window.move_selection(dir);
+    }
+
+    pub fn kb_set_shift(&self, held: bool) {
+        self.keyboard_window.set_lt_shift(held);
+    }
+
+    pub fn kb_press_selected(&self) {
+        self.keyboard_window.press_selected();
+    }
+
     /// Notify the monitor that the user just clicked with the controller so we inspect focus promptly.
     pub fn notify_pointer_click(&self) {
         self.click_hint.store(true, Ordering::Release);
@@ -226,14 +304,52 @@ impl OskService {
     /// Toggle the configured keyboard immediately (called from button/combo shortcut or UI button).
     pub fn toggle_keyboard(&self) {
         let kind = self.current_kind();
-        let opened = toggle_keyboard_now(kind);
+        let opened = match kind {
+            OskKeyboardKind::ControllerKeyboard => {
+                if self.keyboard_window.is_visible() {
+                    self.keyboard_window.hide();
+                    self.last_dismiss_ms.store(now_epoch_ms(), Ordering::Release);
+                    false
+                } else {
+                    self.keyboard_window.show();
+                    true
+                }
+            }
+            OskKeyboardKind::TouchKeyboard | OskKeyboardKind::ClassicOsk => {
+                let is_open = toggle_keyboard_now(kind);
+                if !is_open {
+                    self.last_dismiss_ms.store(now_epoch_ms(), Ordering::Release);
+                }
+                is_open
+            }
+        };
         if let Ok(mut snap) = self.snapshot.lock() {
             snap.keyboard_requested = opened;
+            snap.typing_mode_active = opened;
             snap.last_event = if opened {
-                format!("Manually opened {}", kind.display_name())
+                format!("Opened {} — D-Pad select, A type, B back, LT shift, Y enter, LT+Y dismiss", kind.short_name())
             } else {
-                format!("Toggled {}", kind.display_name())
+                format!("Dismissed {}", kind.short_name())
             };
+        }
+    }
+
+    /// Explicitly dismiss the active keyboard (used by `LT + Y` combo).
+    pub fn dismiss_keyboard(&self) {
+        let kind = self.current_kind();
+        self.last_dismiss_ms.store(now_epoch_ms(), Ordering::Release);
+        match kind {
+            OskKeyboardKind::ControllerKeyboard => {
+                self.keyboard_window.hide();
+            }
+            OskKeyboardKind::TouchKeyboard | OskKeyboardKind::ClassicOsk => {
+                close_keyboard_now(kind);
+            }
+        }
+        if let Ok(mut snap) = self.snapshot.lock() {
+            snap.keyboard_requested = false;
+            snap.typing_mode_active = false;
+            snap.last_event = format!("Dismissed {} (LT + Y)", kind.short_name());
         }
     }
 
@@ -246,6 +362,7 @@ impl OskService {
 
     pub fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.keyboard_window.hide();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -258,6 +375,7 @@ impl Drop for OskService {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_osk_loop(
     stop_flag: Arc<AtomicBool>,
     auto_enabled: Arc<AtomicBool>,
@@ -265,6 +383,8 @@ fn run_osk_loop(
     ignore_self: Arc<AtomicBool>,
     kind: Arc<AtomicU8>,
     click_hint: Arc<AtomicBool>,
+    last_dismiss_ms: Arc<AtomicU64>,
+    keyboard_window: Arc<ControllerKeyboardWindow>,
     snapshot: Arc<Mutex<OskSnapshot>>,
 ) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
@@ -301,21 +421,23 @@ fn run_osk_loop(
             let cooled_down = last_open_time
                 .map(|t| now.duration_since(t) >= Duration::from_millis(650))
                 .unwrap_or(true);
+            let dismiss_cooled = now_epoch_ms().saturating_sub(last_dismiss_ms.load(Ordering::Acquire)) >= 1200;
 
+            let is_open_now = is_keyboard_visible(cur_kind, &keyboard_window);
             let mut event_msg = None;
 
-            if auto && is_editable && (!was_editable || (!same_element) || (had_click && !is_keyboard_visible(cur_kind))) {
+            if auto
+                && is_editable
+                && dismiss_cooled
+                && (!was_editable || !same_element || (had_click && !is_open_now))
+            {
                 if cooled_down {
-                    open_keyboard_now(cur_kind);
+                    open_keyboard_for_kind(cur_kind, &keyboard_window);
                     last_open_time = Some(now);
                     keyboard_opened_by_us = true;
                     event_msg = Some(format!(
                         "Auto-opened {} for {}",
-                        if matches!(cur_kind, OskKeyboardKind::TouchKeyboard) {
-                            "Touch Keyboard"
-                        } else {
-                            "On-Screen Keyboard"
-                        },
+                        cur_kind.short_name(),
                         if info.name.is_empty() {
                             info.control_type.as_str()
                         } else {
@@ -324,10 +446,20 @@ fn run_osk_loop(
                     ));
                     debug!(control = %info.control_type, name = %info.name, "Auto-opened OSK");
                 }
-            } else if auto && !is_editable && was_editable && keyboard_opened_by_us && hide_on_blur.load(Ordering::Acquire) {
-                close_keyboard_now(cur_kind);
+            } else if auto
+                && !is_editable
+                && was_editable
+                && keyboard_opened_by_us
+                && hide_on_blur.load(Ordering::Acquire)
+            {
+                close_keyboard_for_kind(cur_kind, &keyboard_window);
                 keyboard_opened_by_us = false;
                 event_msg = Some("Auto-hid keyboard (left text field)".to_string());
+            }
+
+            let visible_after = is_keyboard_visible(cur_kind, &keyboard_window);
+            if !visible_after {
+                keyboard_opened_by_us = false;
             }
 
             was_editable = is_editable;
@@ -339,7 +471,8 @@ fn run_osk_loop(
                 snap.focused_is_editable = is_editable;
                 snap.focused_control_type = info.control_type;
                 snap.focused_name = info.name;
-                snap.keyboard_requested = keyboard_opened_by_us || is_keyboard_visible(cur_kind);
+                snap.keyboard_requested = visible_after;
+                snap.typing_mode_active = visible_after;
                 if let Some(msg) = event_msg {
                     snap.last_event = msg;
                 }
@@ -426,8 +559,14 @@ unsafe fn inspect_focused_element(uia: &IUIAutomation, self_pid: u32) -> Focused
         }
     }
 
-    // Grab lightweight runtime ID (falls back to name+type hash if SAFEARRAY fails).
-    let runtime_id = vec![pid as i32, ctrl_type_id.0, name_short.len() as i32];
+    // Grab stable identity (process + control type + native hwnd) so typing inside a text field
+    // does not change its identity and erroneously re-open a dismissed keyboard.
+    let hwnd_val = unsafe { el.CurrentNativeWindowHandle().map(|h| h.0 as isize).unwrap_or(0) } as i32;
+    let runtime_id = if hwnd_val != 0 {
+        vec![pid as i32, ctrl_type_id.0, hwnd_val]
+    } else {
+        vec![pid as i32, ctrl_type_id.0]
+    };
 
     FocusedInfo {
         is_editable,
@@ -516,10 +655,25 @@ fn is_touch_keyboard_open() -> bool {
     found
 }
 
-fn is_keyboard_visible(kind: OskKeyboardKind) -> bool {
+fn is_keyboard_visible(kind: OskKeyboardKind, kb_win: &ControllerKeyboardWindow) -> bool {
     match kind {
+        OskKeyboardKind::ControllerKeyboard => kb_win.is_visible(),
         OskKeyboardKind::TouchKeyboard => is_touch_keyboard_open(),
         OskKeyboardKind::ClassicOsk => find_osk_hwnd().is_some(),
+    }
+}
+
+fn open_keyboard_for_kind(kind: OskKeyboardKind, kb_win: &ControllerKeyboardWindow) {
+    match kind {
+        OskKeyboardKind::ControllerKeyboard => kb_win.show(),
+        other => open_keyboard_now(other),
+    }
+}
+
+fn close_keyboard_for_kind(kind: OskKeyboardKind, kb_win: &ControllerKeyboardWindow) {
+    match kind {
+        OskKeyboardKind::ControllerKeyboard => kb_win.hide(),
+        other => close_keyboard_now(other),
     }
 }
 
@@ -572,6 +726,7 @@ fn launch_osk_exe() {
 
 pub fn open_keyboard_now(kind: OskKeyboardKind) {
     match kind {
+        OskKeyboardKind::ControllerKeyboard => {}
         OskKeyboardKind::TouchKeyboard => {
             if !is_touch_keyboard_open() {
                 if !invoke_tabtip_toggle() {
@@ -589,6 +744,7 @@ pub fn open_keyboard_now(kind: OskKeyboardKind) {
 
 pub fn close_keyboard_now(kind: OskKeyboardKind) {
     match kind {
+        OskKeyboardKind::ControllerKeyboard => {}
         OskKeyboardKind::TouchKeyboard => {
             if is_touch_keyboard_open() {
                 let _ = invoke_tabtip_toggle();
@@ -607,8 +763,13 @@ pub fn close_keyboard_now(kind: OskKeyboardKind) {
 pub fn toggle_keyboard_now(kind: OskKeyboardKind) -> bool {
     // Ensure COM is initialized if invoked from a thread without it (harmless if already init).
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let was_open = is_keyboard_visible(kind);
+    let was_open = match kind {
+        OskKeyboardKind::ControllerKeyboard => false,
+        OskKeyboardKind::TouchKeyboard => is_touch_keyboard_open(),
+        OskKeyboardKind::ClassicOsk => find_osk_hwnd().is_some(),
+    };
     match kind {
+        OskKeyboardKind::ControllerKeyboard => false,
         OskKeyboardKind::TouchKeyboard => {
             if !invoke_tabtip_toggle() {
                 launch_tabtip_exe();

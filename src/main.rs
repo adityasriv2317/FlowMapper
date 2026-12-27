@@ -11,17 +11,14 @@ mod osk;
 mod services;
 mod startup;
 mod ui;
+mod updater;
 
-use windows_reactor::{App, WindowPolicy};
+use windows_reactor::App;
 
-use crate::ui::FlowMapperApp;
+use crate::ui::{FlowMapperLaunchInput, FlowMapperShell};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let policy = WindowPolicy::new()
-        .title("Flow Mapper")
-        .client_size(1280.0, 860.0)
-        .minimum_client_size(960.0, 640.0);
-
-    App::run_component_with_policy::<FlowMapperApp>((), policy)?;
+    let start_minimized = startup::should_start_minimized(std::env::args().skip(1));
+    App::run_application::<FlowMapperShell>(FlowMapperLaunchInput { start_minimized })?;
     Ok(())
 }

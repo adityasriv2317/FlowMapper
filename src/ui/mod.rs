@@ -3,6 +3,7 @@ mod live_view;
 mod pages;
 mod palette;
 
+use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,10 +24,262 @@ use crate::services::{ControllerService, LiveSnapshot};
 use crate::startup;
 use crate::ui::live_view::build_live_page;
 use crate::ui::pages::{
-    build_combos_page, build_configure_page, build_devices_page, build_games_page,
-    build_pointer_page, build_profiles_page, build_settings_page,
+    build_about_page, build_combos_page, build_configure_page, build_devices_page,
+    build_games_page, build_pointer_page, build_profiles_page, build_settings_page,
 };
 use crate::ui::palette::{app_icon, pill, UiColors};
+use crate::updater::{open_url, UpdateChecker, UpdateStatus, APP_VERSION};
+
+const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../assets/app.ico");
+
+/// Launch options passed from `main()` into the application shell.
+#[derive(Clone, Debug)]
+pub struct FlowMapperLaunchInput {
+    pub start_minimized: bool,
+}
+
+/// State shared between the persistent tray shell and the reopenable main window.
+struct SharedAppState {
+    app: ApplicationState,
+    service: ControllerService,
+    updater: UpdateChecker,
+    update_status: UpdateStatus,
+    update_notified_version: Option<String>,
+    run_at_startup: bool,
+    active_nav: String,
+    pane_open: bool,
+    mapping_tab: usize,
+    system_is_dark: bool,
+    window_icon_path: String,
+}
+
+#[derive(Clone)]
+pub struct FlowMapperWindowInput {
+    shared: Rc<RefCell<SharedAppState>>,
+    shell_sender: LocalSender<ShellMessage>,
+}
+
+impl PartialEq for FlowMapperWindowInput {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ShellMessage {
+    ShowWindow,
+    ToggleMapping,
+    ToggleOsk,
+    SyncTray,
+    WindowClosed,
+    ExitApp,
+}
+
+/// Application root that keeps the background controller service and system tray icon alive
+/// even when the main window is closed or launched minimized at Windows sign-in.
+pub struct FlowMapperShell {
+    shared: Rc<RefCell<SharedAppState>>,
+    window_input: FlowMapperWindowInput,
+    exiting: bool,
+}
+
+impl Application for FlowMapperShell {
+    type Input = FlowMapperLaunchInput;
+    type Message = ShellMessage;
+
+    fn create(input: &Self::Input, ctx: &ApplicationContext<Self>) -> Self {
+        let mut settings = load_settings();
+        diagnostics::init_tracing(settings.log_verbose);
+
+        // Upgrade legacy startup registry entries (without --minimized) seamlessly.
+        startup::ensure_startup_uses_minimized_arg();
+
+        let (initial_cfg, startup_notice) = load_initial_config(&mut settings);
+        let initial_enabled = !settings.start_paused;
+
+        let service = ControllerService::start(
+            &initial_cfg,
+            initial_enabled,
+            settings.polling_rate_hz,
+            settings.osk_config(),
+            settings.auto_pause_for_games,
+            settings.game_rules.clone(),
+        );
+        let auto_check_updates = settings.auto_check_updates;
+        let app = ApplicationState::new(initial_cfg, settings, startup_notice);
+        let run_at_startup = startup::is_run_at_startup_enabled();
+
+        let updater = UpdateChecker::new();
+        if auto_check_updates {
+            updater.check_in_background();
+        }
+        let update_status = updater.status();
+        let window_icon_path = ensure_runtime_icon_path();
+
+        let system_is_dark = detect_system_dark_mode();
+        let initial_dark = match app.settings.theme {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_is_dark,
+        };
+        service.set_osk_dark_theme(initial_dark);
+
+        let shared = Rc::new(RefCell::new(SharedAppState {
+            app,
+            service,
+            updater,
+            update_status,
+            update_notified_version: None,
+            run_at_startup,
+            active_nav: "live".to_string(),
+            pane_open: true,
+            mapping_tab: 0,
+            system_is_dark,
+            window_icon_path,
+        }));
+        let window_input = FlowMapperWindowInput {
+            shared: Rc::clone(&shared),
+            shell_sender: ctx.sender(),
+        };
+
+        if !input.start_minimized {
+            ctx.show_window("main");
+        }
+
+        Self {
+            shared,
+            window_input,
+            exiting: false,
+        }
+    }
+
+    fn update(&mut self, message: Self::Message, ctx: &ApplicationContext<Self>) {
+        match message {
+            ShellMessage::ShowWindow => {
+                if !self.exiting {
+                    ctx.show_window("main");
+                }
+            }
+            ShellMessage::ToggleMapping => {
+                let mut shared = self.shared.borrow_mut();
+                let next = !shared.service.is_injection_enabled();
+                shared.service.set_injection_enabled(next);
+                shared.app.set_info(if next {
+                    "Mapping resumed. Controller input is active."
+                } else {
+                    "Mapping paused. All synthetic keys and buttons released."
+                });
+            }
+            ShellMessage::ToggleOsk => {
+                let mut shared = self.shared.borrow_mut();
+                shared.service.toggle_osk();
+                let label = shared.service.osk_kind().display_name();
+                shared.app.set_info(format!("Toggled {label}."));
+            }
+            ShellMessage::SyncTray => {
+                // Re-renders the tray tooltip and context menu label.
+            }
+            ShellMessage::WindowClosed => {
+                let minimize_on_close = self.shared.borrow().app.settings.minimize_to_tray_on_close;
+                if !self.exiting && !minimize_on_close {
+                    self.exiting = true;
+                    ctx.exit();
+                }
+            }
+            ShellMessage::ExitApp => {
+                self.exiting = true;
+                ctx.exit();
+            }
+        }
+    }
+
+    fn view(&self, _input: &Self::Input, ctx: &ApplicationViewContext<Self>) -> ApplicationView {
+        let (icon_path, mapping_active, profile_name) = {
+            let shared = self.shared.borrow();
+            (
+                shared.window_icon_path.clone(),
+                shared.service.is_injection_enabled(),
+                shared.app.draft().profile_name.clone(),
+            )
+        };
+
+        let tooltip = format!(
+            "Flow Mapper — {} ({})",
+            if mapping_active { "Active" } else { "Paused" },
+            profile_name
+        );
+        let tooltip: String = tooltip.chars().take(120).collect();
+
+        let toggle_label = if mapping_active {
+            "Pause Mapping"
+        } else {
+            "Resume Mapping"
+        };
+
+        let menu = Menu::new(
+            [
+                MenuItem::item("open", "Open Flow Mapper"),
+                MenuItem::separator("sep1"),
+                MenuItem::item("toggle_mapping", toggle_label),
+                MenuItem::item("toggle_osk", "Toggle On-Screen Keyboard"),
+                MenuItem::separator("sep2"),
+                MenuItem::item("exit", "Exit Flow Mapper"),
+            ],
+            ctx.callback(|key: Key| {
+                if key == Key::from("open") {
+                    ShellMessage::ShowWindow
+                } else if key == Key::from("toggle_mapping") {
+                    ShellMessage::ToggleMapping
+                } else if key == Key::from("toggle_osk") {
+                    ShellMessage::ToggleOsk
+                } else {
+                    ShellMessage::ExitApp
+                }
+            }),
+        );
+
+        let tray = NotifyIcon::new(icon_path)
+            .tooltip(tooltip)
+            .on_activate(ctx.callback(|_pt: ScreenPoint| ShellMessage::ShowWindow))
+            .menu(menu);
+
+        ApplicationView::new()
+            .window::<FlowMapperApp>("main", self.window_input.clone())
+            .notify_icon("tray", tray)
+    }
+}
+
+struct WindowDropGuard {
+    shell_sender: LocalSender<ShellMessage>,
+}
+
+impl Drop for WindowDropGuard {
+    fn drop(&mut self) {
+        let _ = self.shell_sender.send(ShellMessage::WindowClosed);
+    }
+}
+
+fn detect_system_dark_mode() -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            windows::core::w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        value == 0
+    } else {
+        true
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum Message {
@@ -100,6 +353,7 @@ pub enum Message {
     TestRumble { slot: i32, left: f32, right: f32 },
     // Settings
     SetRunAtStartup(bool),
+    SetMinimizeToTrayOnClose(bool),
     SetTheme(ThemeMode),
     SetPollingIndex(usize),
     SetStartPaused(bool),
@@ -109,6 +363,10 @@ pub enum Message {
     SetOskKind(OskKeyboardKind),
     SetAutoOskHideOnBlur(bool),
     SetOskIgnoreSelf(bool),
+    // Updates & links
+    CheckForUpdates,
+    SetAutoCheckUpdates(bool),
+    OpenUrl(String),
 }
 
 #[derive(Clone, Debug)]
@@ -190,14 +448,10 @@ struct ComboModalState {
 }
 
 pub struct FlowMapperApp {
-    app: ApplicationState,
-    service: ControllerService,
+    shared: Rc<RefCell<SharedAppState>>,
+    shell_sender: LocalSender<ShellMessage>,
+    _drop_guard: WindowDropGuard,
     snapshot: LiveSnapshot,
-    active_nav: String,
-    pane_open: bool,
-    mapping_tab: usize,
-    system_is_dark: bool,
-    run_at_startup: bool,
     new_profile_name: String,
     new_game_name: String,
     new_game_exe: String,
@@ -206,8 +460,9 @@ pub struct FlowMapperApp {
     combo_modal: ComboModalState,
     clear_confirm_open: bool,
     delete_profile_target: Option<String>,
+    last_tray_mapping_state: bool,
+    last_tray_profile_name: String,
     tick_timer: Option<ComponentTimer>,
-    window_icon_path: Option<String>,
 }
 
 impl FlowMapperApp {
@@ -217,54 +472,74 @@ impl FlowMapperApp {
     }
 
     fn effective_is_dark(&self) -> bool {
-        match self.app.settings.theme {
+        let shared = self.shared.borrow();
+        match shared.app.settings.theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
-            ThemeMode::System => self.system_is_dark,
-        }
-    }
-
-    fn reactor_theme(&self) -> WindowTheme {
-        match self.app.settings.theme {
-            ThemeMode::System => WindowTheme::System,
-            ThemeMode::Light => WindowTheme::Light,
-            ThemeMode::Dark => WindowTheme::Dark,
+            ThemeMode::System => shared.system_is_dark,
         }
     }
 
     fn sync_osk_to_service(&self) {
-        self.service
-            .update_osk_config(self.app.settings.osk_config());
+        let shared = self.shared.borrow();
+        shared
+            .service
+            .update_osk_config(shared.app.settings.osk_config());
     }
 
     fn sync_game_guard_to_service(&self) {
-        self.service.update_game_guard(
-            self.app.settings.auto_pause_for_games,
-            self.app.settings.game_rules.clone(),
+        let shared = self.shared.borrow();
+        shared.service.update_game_guard(
+            shared.app.settings.auto_pause_for_games,
+            shared.app.settings.game_rules.clone(),
         );
+    }
+
+    fn sync_tray_if_needed(&mut self) {
+        let (enabled, profile) = {
+            let shared = self.shared.borrow();
+            (
+                shared.service.is_injection_enabled(),
+                shared.app.draft().profile_name.clone(),
+            )
+        };
+        if enabled != self.last_tray_mapping_state || profile != self.last_tray_profile_name {
+            self.last_tray_mapping_state = enabled;
+            self.last_tray_profile_name = profile;
+            let _ = self.shell_sender.send(ShellMessage::SyncTray);
+        }
     }
 
     fn add_game_rule(&mut self, rule: GameRule) {
         if rule.exe_name.is_empty() {
-            self.app.set_error("Enter a valid executable name (e.g. cs2.exe).");
+            self.shared
+                .borrow_mut()
+                .app
+                .set_error("Enter a valid executable name (e.g. cs2.exe).");
             return;
         }
-        if self
-            .app
-            .settings
-            .game_rules
-            .iter()
-            .any(|r| r.exe_name == rule.exe_name)
         {
-            self.app
-                .set_info(format!("'{}' is already in the game list.", rule.exe_name));
-            return;
+            let mut shared = self.shared.borrow_mut();
+            if shared
+                .app
+                .settings
+                .game_rules
+                .iter()
+                .any(|r| r.exe_name == rule.exe_name)
+            {
+                let exe = rule.exe_name;
+                shared
+                    .app
+                    .set_info(format!("'{exe}' is already in the game list."));
+                return;
+            }
+            let name = rule.name.clone();
+            shared.app.update_settings(|s| s.game_rules.push(rule));
+            shared
+                .app
+                .set_info(format!("Added '{name}' to auto-pause game list."));
         }
-        let name = rule.name.clone();
-        self.app.update_settings(|s| s.game_rules.push(rule));
         self.sync_game_guard_to_service();
-        self.app
-            .set_info(format!("Added '{name}' to auto-pause game list."));
     }
 
     fn build_action_editor_form(
@@ -436,59 +711,51 @@ impl FlowMapperApp {
     }
 }
 
-fn find_runtime_icon_path() -> Option<String> {
+fn ensure_runtime_icon_path() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("app.ico");
             if sibling.is_file() {
-                return Some(sibling.to_string_lossy().to_string());
+                return sibling.to_string_lossy().to_string();
             }
         }
     }
     let cwd_icon = std::path::Path::new("assets/app.ico");
     if cwd_icon.is_file() {
-        return Some(
-            std::fs::canonicalize(cwd_icon)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| cwd_icon.to_string_lossy().to_string()),
-        );
+        return std::fs::canonicalize(cwd_icon)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| cwd_icon.to_string_lossy().to_string());
     }
-    None
+    let dir = config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let fallback = dir.join("app.ico");
+    if !fallback.is_file() {
+        let _ = std::fs::write(&fallback, EMBEDDED_APP_ICO);
+    }
+    fallback.to_string_lossy().to_string()
 }
 
 impl Component for FlowMapperApp {
-    type Input = ();
+    type Input = FlowMapperWindowInput;
     type Message = Message;
 
-    fn create(_input: &(), ctx: &ComponentContext<Self>) -> Self {
-        let mut settings = load_settings();
-        diagnostics::init_tracing(settings.log_verbose);
-
-        let (initial_cfg, startup_notice) = load_initial_config(&mut settings);
-        let initial_enabled = !settings.start_paused;
-
-        let service = ControllerService::start(
-            &initial_cfg,
-            initial_enabled,
-            settings.polling_rate_hz,
-            settings.osk_config(),
-            settings.auto_pause_for_games,
-            settings.game_rules.clone(),
-        );
-        let snapshot = service.live_snapshot();
-        let app = ApplicationState::new(initial_cfg, settings, startup_notice);
-        let run_at_startup = startup::is_run_at_startup_enabled();
+    fn create(input: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+        let (snapshot, last_tray_mapping_state, last_tray_profile_name) = {
+            let shared = input.shared.borrow();
+            let snap = shared.service.live_snapshot();
+            let enabled = shared.service.is_injection_enabled();
+            let profile = shared.app.draft().profile_name.clone();
+            (snap, enabled, profile)
+        };
 
         let mut this = Self {
-            app,
-            service,
+            shared: Rc::clone(&input.shared),
+            shell_sender: input.shell_sender.clone(),
+            _drop_guard: WindowDropGuard {
+                shell_sender: input.shell_sender.clone(),
+            },
             snapshot,
-            active_nav: "live".to_string(),
-            pane_open: true,
-            mapping_tab: 0,
-            system_is_dark: true,
-            run_at_startup,
             new_profile_name: String::new(),
             new_game_name: String::new(),
             new_game_exe: String::new(),
@@ -507,9 +774,12 @@ impl Component for FlowMapperApp {
             },
             clear_confirm_open: false,
             delete_profile_target: None,
+            last_tray_mapping_state,
+            last_tray_profile_name,
             tick_timer: None,
-            window_icon_path: find_runtime_icon_path(),
         };
+        let dark = this.effective_is_dark();
+        this.shared.borrow().service.set_osk_dark_theme(dark);
         this.schedule_tick(ctx);
         this
     }
@@ -517,58 +787,103 @@ impl Component for FlowMapperApp {
     fn update(&mut self, message: Message, ctx: &ComponentContext<Self>) {
         match message {
             Message::Tick => {
-                self.snapshot = self.service.live_snapshot();
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    self.snapshot = shared.service.live_snapshot();
+                    let next_status = shared.updater.status();
+                    if next_status != shared.update_status {
+                        if let UpdateStatus::UpdateAvailable(ref info) = next_status {
+                            if shared.update_notified_version.as_deref()
+                                != Some(info.version.as_str())
+                            {
+                                shared.update_notified_version = Some(info.version.clone());
+                                let ver = info.version.clone();
+                                shared.app.set_info(format!(
+                                    "Update available: Flow Mapper v{ver} is ready on GitHub."
+                                ));
+                            }
+                        }
+                        shared.update_status = next_status;
+                    }
+                }
+                self.sync_tray_if_needed();
                 self.schedule_tick(ctx);
             }
             Message::ColorSchemeChanged(scheme) => {
-                self.system_is_dark = scheme == ColorScheme::Dark;
+                let dark = scheme == ColorScheme::Dark;
+                let effective = {
+                    let mut shared = self.shared.borrow_mut();
+                    shared.system_is_dark = dark;
+                    match shared.app.settings.theme {
+                        ThemeMode::Dark => true,
+                        ThemeMode::Light => false,
+                        ThemeMode::System => dark,
+                    }
+                };
+                self.shared.borrow().service.set_osk_dark_theme(effective);
             }
             Message::Navigate(tag) => {
                 if !tag.is_empty() {
-                    self.active_nav = tag;
+                    self.shared.borrow_mut().active_nav = tag;
                 }
             }
-            Message::SetPaneOpen(open) => self.pane_open = open,
-            Message::SetMappingTab(tab) => self.mapping_tab = tab,
+            Message::SetPaneOpen(open) => self.shared.borrow_mut().pane_open = open,
+            Message::SetMappingTab(tab) => self.shared.borrow_mut().mapping_tab = tab,
             Message::ToggleInjection => {
-                let next = !self.service.is_injection_enabled();
-                self.service.set_injection_enabled(next);
-                self.snapshot.telemetry.injection_enabled = next;
-                self.app.set_info(if next {
-                    "Mapping resumed. Controller input is active."
-                } else {
-                    "Mapping paused. All synthetic keys and buttons released."
-                });
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    let next = !shared.service.is_injection_enabled();
+                    shared.service.set_injection_enabled(next);
+                    self.snapshot.telemetry.injection_enabled = next;
+                    shared.app.set_info(if next {
+                        "Mapping resumed. Controller input is active."
+                    } else {
+                        "Mapping paused. All synthetic keys and buttons released."
+                    });
+                }
+                self.sync_tray_if_needed();
             }
             Message::ToggleOsk => {
-                self.service.toggle_osk();
-                self.app.set_info(format!(
-                    "Toggled {}.",
-                    self.service.osk_kind().display_name()
-                ));
+                let mut shared = self.shared.borrow_mut();
+                shared.service.toggle_osk();
+                let label = shared.service.osk_kind().display_name();
+                shared.app.set_info(format!("Toggled {label}."));
             }
             Message::TriggerSystemAction(action) => {
-                self.service.trigger_system_action(action);
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                shared.service.trigger_system_action(action);
+                shared
+                    .app
                     .set_info(format!("Triggered action: {}.", action.short_label()));
             }
-            Message::Undo => self.app.undo(),
+            Message::Undo => self.shared.borrow_mut().app.undo(),
             Message::Apply => {
-                let applied = self.app.apply();
-                self.service.apply_config(&applied);
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    let applied = shared.app.apply();
+                    shared.service.apply_config(&applied);
+                }
+                self.sync_tray_if_needed();
             }
-            Message::ApplyRecommendedDefaults => self.app.apply_recommended_defaults(),
-            Message::ResetPointer => self.app.reset_pointer_settings(),
+            Message::ApplyRecommendedDefaults => {
+                self.shared.borrow_mut().app.apply_recommended_defaults();
+            }
+            Message::ResetPointer => self.shared.borrow_mut().app.reset_pointer_settings(),
             Message::ExportProfile => {
-                let file_name = format!("{}.json", self.app.draft().profile_name);
+                let file_name = format!(
+                    "{}.json",
+                    self.shared.borrow().app.draft().profile_name
+                );
                 if let Some(path) = FileDialog::new()
                     .set_title("Export Flow Mapper Profile")
                     .add_filter("JSON profile", &["json"])
                     .set_file_name(&file_name)
                     .save_file()
                 {
-                    if let Err(err) = self.app.save_to_file(&path) {
-                        self.app
+                    let mut shared = self.shared.borrow_mut();
+                    if let Err(err) = shared.app.save_to_file(&path) {
+                        shared
+                            .app
                             .set_error(format!("Failed to export profile: {err}"));
                     }
                 }
@@ -579,71 +894,100 @@ impl Component for FlowMapperApp {
                     .add_filter("JSON profile", &["json"])
                     .pick_file()
                 {
-                    if let Err(err) = self.app.load_from_file(&path) {
-                        self.app
+                    let mut shared = self.shared.borrow_mut();
+                    if let Err(err) = shared.app.load_from_file(&path) {
+                        shared
+                            .app
                             .set_error(format!("Could not import profile: {err}"));
                     }
                 }
             }
             Message::RequestClearMappings => {
-                if self.app.draft().assigned_count() == 0 {
-                    self.app.set_info("Draft has no mappings to clear.");
-                } else if self.app.settings.confirm_clear {
+                let mut shared = self.shared.borrow_mut();
+                if shared.app.draft().assigned_count() == 0 {
+                    shared.app.set_info("Draft has no mappings to clear.");
+                } else if shared.app.settings.confirm_clear {
                     self.clear_confirm_open = true;
                 } else {
-                    self.app.clear_mappings();
+                    shared.app.clear_mappings();
                 }
             }
             Message::ClearDialogClosed(res) => {
                 self.clear_confirm_open = false;
                 if res == ContentDialogResult::Primary {
-                    self.app.clear_mappings();
+                    self.shared.borrow_mut().app.clear_mappings();
                 }
             }
-            Message::SetStickMode(stick, mode) => self.app.set_stick_mode(stick, mode),
+            Message::SetStickMode(stick, mode) => {
+                self.shared.borrow_mut().app.set_stick_mode(stick, mode);
+            }
             Message::SetSensitivity(v) => {
-                let push = !self.app.is_dirty();
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
                     .update_pointer(push, |p| p.sensitivity = (v * 20.0).round() / 20.0);
             }
             Message::SetDeadZone(v) => {
-                let push = !self.app.is_dirty();
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
                     .update_pointer(push, |p| p.dead_zone = (v * 100.0).round() / 100.0);
             }
             Message::SetOuterDeadZone(v) => {
-                let push = !self.app.is_dirty();
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
                     .update_pointer(push, |p| p.outer_dead_zone = (v * 100.0).round() / 100.0);
             }
             Message::SetScrollSpeed(v) => {
-                let push = !self.app.is_dirty();
-                self.app.update_pointer(push, |p| p.scroll_speed = v.round());
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
+                    .update_pointer(push, |p| p.scroll_speed = v.round());
             }
             Message::SetTriggerThreshold(v) => {
-                let push = !self.app.is_dirty();
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
                     .update_pointer(push, |p| p.trigger_threshold = (v * 20.0).round() / 20.0);
             }
             Message::SetAccelEnabled(checked) => {
-                self.app
+                self.shared
+                    .borrow_mut()
+                    .app
                     .update_pointer(true, |p| p.acceleration_enabled = checked);
             }
             Message::SetAccelExponent(v) => {
-                let push = !self.app.is_dirty();
-                self.app
+                let mut shared = self.shared.borrow_mut();
+                let push = !shared.app.is_dirty();
+                shared
+                    .app
                     .update_pointer(push, |p| p.acceleration_exponent = (v * 20.0).round() / 20.0);
             }
             Message::SetInvertX(checked) => {
-                self.app.update_pointer(true, |p| p.invert_x = checked);
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_pointer(true, |p| p.invert_x = checked);
             }
             Message::SetInvertY(checked) => {
-                self.app.update_pointer(true, |p| p.invert_y = checked);
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_pointer(true, |p| p.invert_y = checked);
             }
             // Binding editor
             Message::OpenMappingEditor(ctrl) => {
-                self.app.selected_control = Some(ctrl);
-                let action = self.app.draft().get_mapping(ctrl);
+                let action = {
+                    let mut shared = self.shared.borrow_mut();
+                    shared.app.selected_control = Some(ctrl);
+                    shared.app.draft().get_mapping(ctrl)
+                };
                 self.binding_modal = BindingModalState {
                     open: true,
                     control: Some(ctrl),
@@ -665,7 +1009,7 @@ impl Component for FlowMapperApp {
                 if res == ContentDialogResult::Primary {
                     if let Some(ctrl) = self.binding_modal.control {
                         let action = self.binding_modal.editor.to_action();
-                        self.app.set_mapping(ctrl, action);
+                        self.shared.borrow_mut().app.set_mapping(ctrl, action);
                     }
                 }
                 self.binding_modal.open = false;
@@ -683,8 +1027,16 @@ impl Component for FlowMapperApp {
                 };
             }
             Message::OpenEditComboEditor(id) => {
-                if let Some(existing) = self.app.draft().combos.iter().find(|c| c.id == id).cloned()
-                {
+                let existing = self
+                    .shared
+                    .borrow()
+                    .app
+                    .draft()
+                    .combos
+                    .iter()
+                    .find(|c| c.id == id)
+                    .cloned();
+                if let Some(existing) = existing {
                     self.combo_modal = ComboModalState {
                         open: true,
                         editing_id: Some(existing.id),
@@ -702,9 +1054,13 @@ impl Component for FlowMapperApp {
                     self.combo_modal.buttons.push(ctrl);
                 }
             }
-            Message::ToggleCombo { id, enabled } => self.app.toggle_combo(&id, enabled),
-            Message::DeleteCombo(id) => self.app.delete_combo(&id),
-            Message::ResetDefaultCombos => self.app.reset_default_combos(),
+            Message::ToggleCombo { id, enabled } => {
+                self.shared.borrow_mut().app.toggle_combo(&id, enabled);
+            }
+            Message::DeleteCombo(id) => self.shared.borrow_mut().app.delete_combo(&id),
+            Message::ResetDefaultCombos => {
+                self.shared.borrow_mut().app.reset_default_combos();
+            }
             Message::ComboDialogClosed(res) => {
                 if res == ContentDialogResult::Primary && self.combo_modal.buttons.len() >= 2 {
                     let id = self.combo_modal.editing_id.clone().unwrap_or_else(|| {
@@ -732,9 +1088,11 @@ impl Component for FlowMapperApp {
                         buttons: self.combo_modal.buttons.clone(),
                         action: self.combo_modal.editor.to_action(),
                     };
-                    self.app.upsert_combo(combo);
+                    self.shared.borrow_mut().app.upsert_combo(combo);
                 } else if res == ContentDialogResult::Primary {
-                    self.app
+                    self.shared
+                        .borrow_mut()
+                        .app
                         .set_error("Please select at least 2 buttons for a combo chord.");
                 }
                 self.combo_modal.open = false;
@@ -743,32 +1101,57 @@ impl Component for FlowMapperApp {
             Message::SetNewProfileName(name) => self.new_profile_name = name,
             Message::CreateProfile { copy_current } => {
                 let target = self.new_profile_name.trim().to_string();
-                match self.app.create_profile(&target, copy_current) {
+                let res = self
+                    .shared
+                    .borrow_mut()
+                    .app
+                    .create_profile(&target, copy_current);
+                match res {
                     Ok(_) => {
-                        let cfg = self.app.draft().clone();
-                        self.service.apply_config(&cfg);
+                        {
+                            let shared = self.shared.borrow();
+                            let cfg = shared.app.draft().clone();
+                            shared.service.apply_config(&cfg);
+                        }
                         self.new_profile_name.clear();
+                        self.sync_tray_if_needed();
                     }
                     Err(err) => self
+                        .shared
+                        .borrow_mut()
                         .app
                         .set_error(format!("Could not create profile: {err}")),
                 }
             }
-            Message::SwitchProfile(name) => match self.app.switch_profile(&name) {
-                Ok(cfg) => self.service.apply_config(&cfg),
-                Err(err) => self
-                    .app
-                    .set_error(format!("Could not load profile '{name}': {err}")),
-            },
+            Message::SwitchProfile(name) => {
+                let res = self.shared.borrow_mut().app.switch_profile(&name);
+                match res {
+                    Ok(cfg) => {
+                        self.shared.borrow().service.apply_config(&cfg);
+                        self.sync_tray_if_needed();
+                    }
+                    Err(err) => self
+                        .shared
+                        .borrow_mut()
+                        .app
+                        .set_error(format!("Could not load profile '{name}': {err}")),
+                }
+            }
             Message::RequestDeleteProfile(name) => self.delete_profile_target = Some(name),
             Message::DeleteProfileDialogClosed(res) => {
                 let target = self.delete_profile_target.take();
                 if res == ContentDialogResult::Primary {
                     if let Some(name) = target {
-                        match self.app.delete_profile(&name) {
-                            Ok(Some(next_cfg)) => self.service.apply_config(&next_cfg),
+                        let del_res = self.shared.borrow_mut().app.delete_profile(&name);
+                        match del_res {
+                            Ok(Some(next_cfg)) => {
+                                self.shared.borrow().service.apply_config(&next_cfg);
+                                self.sync_tray_if_needed();
+                            }
                             Ok(None) => {}
                             Err(err) => self
+                                .shared
+                                .borrow_mut()
                                 .app
                                 .set_error(format!("Could not delete profile '{name}': {err}")),
                         }
@@ -779,19 +1162,26 @@ impl Component for FlowMapperApp {
                 let dir = config_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 if let Err(err) = Command::new("explorer.exe").arg(&dir).spawn() {
-                    self.app.set_error(format!("Could not open folder: {err}"));
+                    self.shared
+                        .borrow_mut()
+                        .app
+                        .set_error(format!("Could not open folder: {err}"));
                 }
             }
             // Games auto-pause
             Message::SetAutoPauseForGames(enabled) => {
-                self.app
-                    .update_settings(|s| s.auto_pause_for_games = enabled);
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    shared
+                        .app
+                        .update_settings(|s| s.auto_pause_for_games = enabled);
+                    shared.app.set_info(if enabled {
+                        "Game auto-pause enabled."
+                    } else {
+                        "Game auto-pause disabled."
+                    });
+                }
                 self.sync_game_guard_to_service();
-                self.app.set_info(if enabled {
-                    "Game auto-pause enabled."
-                } else {
-                    "Game auto-pause disabled."
-                });
             }
             Message::SetNewGameName(name) => self.new_game_name = name,
             Message::SetNewGameExe(exe) => self.new_game_exe = exe,
@@ -825,7 +1215,7 @@ impl Component for FlowMapperApp {
                 let found = scan_installed_games();
                 let count = found.len();
                 self.detected_games = found;
-                self.app.set_info(if count == 0 {
+                self.shared.borrow_mut().app.set_info(if count == 0 {
                     "No Steam or Epic Games manifests found on this PC. Use Browse .exe... to add games manually.".to_string()
                 } else {
                     format!("Found {count} installed game(s). Click '+ Add' to watch them.")
@@ -833,7 +1223,7 @@ impl Component for FlowMapperApp {
             }
             Message::AddDetectedGame(rule) => self.add_game_rule(rule),
             Message::ToggleGameRule { id, enabled } => {
-                self.app.update_settings(|s| {
+                self.shared.borrow_mut().app.update_settings(|s| {
                     if let Some(r) = s.game_rules.iter_mut().find(|r| r.id == id) {
                         r.enabled = enabled;
                     }
@@ -841,99 +1231,205 @@ impl Component for FlowMapperApp {
                 self.sync_game_guard_to_service();
             }
             Message::RemoveGameRule(id) => {
-                self.app
-                    .update_settings(|s| s.game_rules.retain(|r| r.id != id));
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    shared
+                        .app
+                        .update_settings(|s| s.game_rules.retain(|r| r.id == id));
+                    shared.app.set_info("Removed game from auto-pause list.");
+                }
                 self.sync_game_guard_to_service();
-                self.app.set_info("Removed game from auto-pause list.");
             }
             // Devices
-            Message::SelectDevice(dev_id) => self.app.set_preferred_device(dev_id),
+            Message::SelectDevice(dev_id) => {
+                self.shared.borrow_mut().app.set_preferred_device(dev_id);
+            }
             Message::TestRumble { slot, left, right } => {
                 if slot >= 0 {
-                    self.service.trigger_rumble(slot as u32, left, right, 320);
+                    self.shared
+                        .borrow()
+                        .service
+                        .trigger_rumble(slot as u32, left, right, 320);
                 }
             }
             // Settings
             Message::SetRunAtStartup(enabled) => match startup::set_run_at_startup(enabled) {
                 Ok(()) => {
-                    self.run_at_startup = enabled;
-                    self.app.set_info(if enabled {
-                        "Flow Mapper will launch automatically at Windows sign-in."
+                    let mut shared = self.shared.borrow_mut();
+                    shared.run_at_startup = enabled;
+                    shared.app.set_info(if enabled {
+                        "Flow Mapper will launch minimized to the system tray at Windows sign-in."
                     } else {
                         "Removed Flow Mapper from Windows startup."
                     });
                 }
                 Err(err) => {
-                    self.run_at_startup = startup::is_run_at_startup_enabled();
-                    self.app.set_error(format!("Startup setting failed: {err}"));
+                    let mut shared = self.shared.borrow_mut();
+                    shared.run_at_startup = startup::is_run_at_startup_enabled();
+                    shared
+                        .app
+                        .set_error(format!("Startup setting failed: {err}"));
                 }
             },
-            Message::SetTheme(mode) => {
-                self.app.update_settings(|s| s.theme = mode);
-                self.app
-                    .set_info(format!("Theme set to {}.", mode.display_name()));
-            }
-            Message::SetPollingIndex(idx) => {
-                self.app.update_settings(|s| s.set_polling_index(idx));
-                let hz = self.app.settings.polling_rate_hz;
-                self.service.set_polling_rate_hz(hz);
-                self.app
-                    .set_info(format!("Polling rate updated to {hz} Hz."));
-            }
-            Message::SetStartPaused(v) => self.app.update_settings(|s| s.start_paused = v),
-            Message::SetConfirmClear(v) => self.app.update_settings(|s| s.confirm_clear = v),
-            Message::SetLogVerbose(v) => self.app.update_settings(|s| s.log_verbose = v),
-            Message::SetAutoOskEnabled(v) => {
-                self.app.update_settings(|s| s.auto_osk_enabled = v);
-                self.sync_osk_to_service();
-                self.app.set_info(if v {
-                    "Auto On-Screen Keyboard enabled."
+            Message::SetMinimizeToTrayOnClose(enabled) => {
+                let mut shared = self.shared.borrow_mut();
+                shared
+                    .app
+                    .update_settings(|s| s.minimize_to_tray_on_close = enabled);
+                shared.app.set_info(if enabled {
+                    "Closing the window will minimize Flow Mapper to the system tray."
                 } else {
-                    "Auto On-Screen Keyboard disabled."
+                    "Closing the window will exit Flow Mapper completely."
                 });
             }
-            Message::SetOskKind(kind) => {
-                self.app.update_settings(|s| s.osk_kind = kind);
+            Message::SetTheme(mode) => {
+                let effective = {
+                    let mut shared = self.shared.borrow_mut();
+                    shared.app.update_settings(|s| s.theme = mode);
+                    shared
+                        .app
+                        .set_info(format!("Theme set to {}.", mode.display_name()));
+                    match mode {
+                        ThemeMode::Dark => true,
+                        ThemeMode::Light => false,
+                        ThemeMode::System => shared.system_is_dark,
+                    }
+                };
+                self.shared.borrow().service.set_osk_dark_theme(effective);
+            }
+            Message::SetPollingIndex(idx) => {
+                let mut shared = self.shared.borrow_mut();
+                shared.app.update_settings(|s| s.set_polling_index(idx));
+                let hz = shared.app.settings.polling_rate_hz;
+                shared.service.set_polling_rate_hz(hz);
+                shared
+                    .app
+                    .set_info(format!("Polling rate updated to {hz} Hz."));
+            }
+            Message::SetStartPaused(v) => {
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_settings(|s| s.start_paused = v);
+            }
+            Message::SetConfirmClear(v) => {
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_settings(|s| s.confirm_clear = v);
+            }
+            Message::SetLogVerbose(v) => {
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_settings(|s| s.log_verbose = v);
+            }
+            Message::SetAutoOskEnabled(v) => {
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    shared
+                        .app
+                        .update_settings(|s| s.auto_osk_enabled = v);
+                    shared.app.set_info(if v {
+                        "Auto On-Screen Keyboard enabled."
+                    } else {
+                        "Auto On-Screen Keyboard disabled."
+                    });
+                }
                 self.sync_osk_to_service();
-                self.app
-                    .set_info(format!("Keyboard set to {}.", kind.display_name()));
+            }
+            Message::SetOskKind(kind) => {
+                {
+                    let mut shared = self.shared.borrow_mut();
+                    shared.app.update_settings(|s| s.osk_kind = kind);
+                    shared
+                        .app
+                        .set_info(format!("Keyboard set to {}.", kind.display_name()));
+                }
+                self.sync_osk_to_service();
             }
             Message::SetAutoOskHideOnBlur(v) => {
-                self.app.update_settings(|s| s.auto_osk_hide_on_blur = v);
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_settings(|s| s.auto_osk_hide_on_blur = v);
                 self.sync_osk_to_service();
             }
             Message::SetOskIgnoreSelf(v) => {
-                self.app.update_settings(|s| s.osk_ignore_self = v);
+                self.shared
+                    .borrow_mut()
+                    .app
+                    .update_settings(|s| s.osk_ignore_self = v);
                 self.sync_osk_to_service();
+            }
+            Message::CheckForUpdates => {
+                let mut shared = self.shared.borrow_mut();
+                shared.updater.check_in_background();
+                shared.update_status = UpdateStatus::Checking;
+                shared
+                    .app
+                    .set_info("Checking GitHub Releases for updates...");
+            }
+            Message::SetAutoCheckUpdates(v) => {
+                let mut shared = self.shared.borrow_mut();
+                shared
+                    .app
+                    .update_settings(|s| s.auto_check_updates = v);
+                shared.app.set_info(if v {
+                    "Automatic update checks enabled."
+                } else {
+                    "Automatic update checks disabled."
+                });
+            }
+            Message::OpenUrl(url) => {
+                if let Err(err) = open_url(&url) {
+                    self.shared.borrow_mut().app.set_error(err);
+                }
             }
         }
     }
 
-    fn view(&self, _input: &(), ctx: &mut ViewContext<Self>) -> View {
+    fn view(&self, _input: &Self::Input, ctx: &mut ViewContext<Self>) -> View {
         ctx.on_color_scheme(ctx.callback(Message::ColorSchemeChanged));
 
-        let mut visuals = WindowVisuals::new()
+        let shared = self.shared.borrow();
+        let app = &shared.app;
+        let active_nav = shared.active_nav.as_str();
+        let pane_open = shared.pane_open;
+        let mapping_tab = shared.mapping_tab;
+        let run_at_startup = shared.run_at_startup;
+        let update_status = &shared.update_status;
+        let window_icon_path = shared.window_icon_path.as_str();
+
+        let visuals = WindowVisuals::new()
             .backdrop(SystemBackdrop::Mica)
-            .theme(self.reactor_theme())
+            .theme(match app.settings.theme {
+                ThemeMode::System => WindowTheme::System,
+                ThemeMode::Light => WindowTheme::Light,
+                ThemeMode::Dark => WindowTheme::Dark,
+            })
             .client_size(1280.0, 860.0)
             .constraints(WindowConstraints {
                 min_width: Some(960.0),
                 min_height: Some(640.0),
                 max_width: None,
                 max_height: None,
-            });
-        if let Some(ref icon_path) = self.window_icon_path {
-            visuals = visuals.icon(icon_path.as_str());
-        }
+            })
+            .icon(window_icon_path);
         ctx.window_visuals(visuals);
         ctx.window_title("Flow Mapper");
 
-        let c = UiColors::for_scheme(self.effective_is_dark());
+        let is_dark = match app.settings.theme {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => shared.system_is_dark,
+        };
+        let c = UiColors::for_scheme(is_dark);
         let live = &self.snapshot.state;
         let active_enabled = self.snapshot.telemetry.injection_enabled;
         let paused_by_game = self.snapshot.telemetry.paused_by_game.as_deref();
 
-        let page_title = match self.active_nav.as_str() {
+        let page_title = match active_nav {
             "live" => "Live Controls",
             "configure" => "Configure Mappings",
             "combos" => "Combos & Shortcuts",
@@ -942,17 +1438,16 @@ impl Component for FlowMapperApp {
             "profiles" => "Profiles",
             "devices" => "Devices & Test",
             "settings" => "Settings",
+            "about" => "About Flow Mapper",
             _ => "Live Controls",
         };
 
-        let page_body: View = match self.active_nav.as_str() {
-            "live" => build_live_page(&self.app, &self.snapshot, c, ctx),
-            "configure" => {
-                build_configure_page(&self.app, &self.snapshot, self.mapping_tab, c, ctx)
-            }
-            "combos" => build_combos_page(&self.app, &self.snapshot, c, ctx),
+        let page_body: View = match active_nav {
+            "live" => build_live_page(app, &self.snapshot, c, ctx),
+            "configure" => build_configure_page(app, &self.snapshot, mapping_tab, c, ctx),
+            "combos" => build_combos_page(app, &self.snapshot, c, ctx),
             "games" => build_games_page(
-                &self.app,
+                app,
                 &self.snapshot,
                 &self.new_game_name,
                 &self.new_game_exe,
@@ -960,18 +1455,24 @@ impl Component for FlowMapperApp {
                 c,
                 ctx,
             ),
-            "pointer" => build_pointer_page(&self.app, &self.snapshot, c, ctx),
-            "profiles" => build_profiles_page(&self.app, &self.new_profile_name, c, ctx),
-            "devices" => build_devices_page(&self.app, &self.snapshot, c, ctx),
-            "settings" => {
-                build_settings_page(&self.app, &self.snapshot, self.run_at_startup, c, ctx)
-            }
-            _ => build_live_page(&self.app, &self.snapshot, c, ctx),
+            "pointer" => build_pointer_page(app, &self.snapshot, c, ctx),
+            "profiles" => build_profiles_page(app, &self.new_profile_name, c, ctx),
+            "devices" => build_devices_page(app, &self.snapshot, c, ctx),
+            "settings" => build_settings_page(
+                app,
+                &self.snapshot,
+                run_at_startup,
+                update_status,
+                c,
+                ctx,
+            ),
+            "about" => build_about_page(app, update_status, c, ctx),
+            _ => build_live_page(app, &self.snapshot, c, ctx),
         };
 
         let content_header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .margin(Thickness::new(24.0, 14.0, 24.0, 8.0))
+            .margin(Thickness::new(24.0, 12.0, 24.0, 6.0))
             .children((
                 StackPanel::new().spacing(2.0).grid_column(0).children((
                     TextBlock::new()
@@ -981,15 +1482,15 @@ impl Component for FlowMapperApp {
                     TextBlock::new()
                         .text(format!(
                             "Profile: {}{}",
-                            self.app.draft().profile_name,
-                            if self.app.is_dirty() {
+                            app.draft().profile_name,
+                            if app.is_dirty() {
                                 "  ·  Unsaved draft changes"
                             } else {
                                 ""
                             }
                         ))
                         .font_size(11.5)
-                        .foreground(if self.app.is_dirty() {
+                        .foreground(if app.is_dirty() {
                             c.warning
                         } else {
                             c.muted_text
@@ -1001,6 +1502,15 @@ impl Component for FlowMapperApp {
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
                     .children((
+                        if let UpdateStatus::UpdateAvailable(info) = update_status {
+                            View::from(
+                                Button::new()
+                                    .content(format!("↑ Update v{}", info.version))
+                                    .on_click(ctx.message(Message::Navigate("about".into()))),
+                            )
+                        } else {
+                            TextBlock::new().text("").into()
+                        },
                         if let Some(game) = paused_by_game {
                             View::from(pill(
                                 format!("⏸ Game Active: {game}"),
@@ -1053,9 +1563,9 @@ impl Component for FlowMapperApp {
                     .columns([GridLength::STAR, GridLength::Auto])
                     .children((
                         TextBlock::new()
-                            .text(&self.app.status_message)
+                            .text(&app.status_message)
                             .font_size(11.5)
-                            .foreground(if self.app.status_is_error {
+                            .foreground(if app.status_is_error {
                                 c.warning
                             } else {
                                 c.muted_text
@@ -1067,7 +1577,7 @@ impl Component for FlowMapperApp {
                             .spacing(8.0)
                             .grid_column(1)
                             .children((
-                                if self.app.is_dirty() {
+                                if app.is_dirty() {
                                     View::from(
                                         Button::new()
                                             .content("Apply Draft")
@@ -1080,12 +1590,12 @@ impl Component for FlowMapperApp {
                                 TextBlock::new()
                                     .text(format!(
                                         "OSK: {}  ·  Games: {}  ·  {} Hz",
-                                        if self.app.settings.auto_osk_enabled {
+                                        if app.settings.auto_osk_enabled {
                                             "Auto"
                                         } else {
                                             "Manual"
                                         },
-                                        self.app.settings.game_rules.len(),
+                                        app.settings.game_rules.len(),
                                         self.snapshot.telemetry.actual_poll_hz
                                     ))
                                     .font_family("Consolas")
@@ -1105,7 +1615,7 @@ impl Component for FlowMapperApp {
                     .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
                     .content(
                         Border::new()
-                            .padding(Thickness::new(24.0, 4.0, 24.0, 20.0))
+                            .padding(Thickness::new(24.0, 4.0, 24.0, 16.0))
                             .content(page_body),
                     ),
                 status_bar.grid_row(2),
@@ -1117,7 +1627,7 @@ impl Component for FlowMapperApp {
             .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
             .is_settings_visible(false)
             .open_pane_length(220.0)
-            .is_pane_open(self.pane_open)
+            .is_pane_open(pane_open)
             .on_is_pane_open_changed(ctx.callback(Message::SetPaneOpen))
             .on_selected_tag_changed(ctx.callback(|tag: Option<Rc<str>>| {
                 Message::Navigate(tag.map(|s| s.to_string()).unwrap_or_default())
@@ -1127,43 +1637,50 @@ impl Component for FlowMapperApp {
                     .tag("live")
                     .icon(Icon::symbol(Symbol::Play))
                     .content("Live Controls")
-                    .is_selected(self.active_nav == "live"),
+                    .is_selected(active_nav == "live"),
                 NavigationViewItem::new()
                     .tag("configure")
                     .icon(Icon::symbol(Symbol::Edit))
                     .content("Configure")
-                    .is_selected(self.active_nav == "configure"),
+                    .is_selected(active_nav == "configure"),
                 NavigationViewItem::new()
                     .tag("combos")
                     .icon(Icon::symbol(Symbol::Keyboard))
                     .content("Combos & Shortcuts")
-                    .is_selected(self.active_nav == "combos"),
+                    .is_selected(active_nav == "combos"),
                 NavigationViewItem::new()
                     .tag("games")
                     .icon(Icon::symbol(Symbol::Pause))
                     .content("Games (Auto-Pause)")
-                    .is_selected(self.active_nav == "games"),
+                    .is_selected(active_nav == "games"),
                 NavigationViewItem::new()
                     .tag("pointer")
                     .icon(Icon::symbol(Symbol::Target))
                     .content("Pointer & Sticks")
-                    .is_selected(self.active_nav == "pointer"),
+                    .is_selected(active_nav == "pointer"),
                 NavigationViewItem::new()
                     .tag("profiles")
                     .icon(Icon::symbol(Symbol::List))
                     .content("Profiles")
-                    .is_selected(self.active_nav == "profiles"),
+                    .is_selected(active_nav == "profiles"),
                 NavigationViewItem::new()
                     .tag("devices")
                     .icon(Icon::symbol(Symbol::Manage))
                     .content("Devices & Test")
-                    .is_selected(self.active_nav == "devices"),
+                    .is_selected(active_nav == "devices"),
             ))
-            .footer_menu_items((NavigationViewItem::new()
-                .tag("settings")
-                .icon(Icon::symbol(Symbol::Setting))
-                .content("Settings")
-                .is_selected(self.active_nav == "settings"),))
+            .footer_menu_items((
+                NavigationViewItem::new()
+                    .tag("about")
+                    .icon(Icon::symbol(Symbol::Help))
+                    .content("About & Updates")
+                    .is_selected(active_nav == "about"),
+                NavigationViewItem::new()
+                    .tag("settings")
+                    .icon(Icon::symbol(Symbol::Setting))
+                    .content("Settings")
+                    .is_selected(active_nav == "settings"),
+            ))
             .content(main_pane);
 
         // Native ContentDialogs
@@ -1257,7 +1774,7 @@ impl Component for FlowMapperApp {
                 TextBlock::new()
                     .text(format!(
                         "This removes {} assigned button/stick mappings from your draft. You can still Undo or skip Apply.",
-                        self.app.draft().assigned_count()
+                        app.draft().assigned_count()
                     ))
                     .text_wrapping(TextWrapping::Wrap),
             )
@@ -1280,7 +1797,7 @@ impl Component for FlowMapperApp {
 
         let title_bar = TitleBar::new()
             .title("Flow Mapper")
-            .subtitle(format!("v0.3 · Native WinUI 3 · {}", self.app.draft().profile_name))
+            .subtitle(format!("v{APP_VERSION} · Native WinUI 3 · {}", app.draft().profile_name))
             .icon(app_icon());
 
         let root = Grid::new()
