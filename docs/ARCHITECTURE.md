@@ -1,4 +1,4 @@
-# Flow Mapper — Architecture Overview (v0.4.0)
+# Flow Mapper — Architecture Overview (v0.4.1)
 
 Flow Mapper separates native WinUI 3 UI presentation and system tray shell management from low-level controller polling, chord evaluation, automatic On-Screen Keyboard monitoring, game auto-pause detection, update checking, and input injection.
 

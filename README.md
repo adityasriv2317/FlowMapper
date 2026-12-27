@@ -1,4 +1,4 @@
-# Flow Mapper (v0.4.0)
+# Flow Mapper (v0.4.1)
 
 Native **Windows 11 WinUI 3** controller-to-mouse/keyboard mapping utility built with **Rust**, **`windows-reactor`** (native WinUI 3 controls + Mica backdrop, no XAML), **XInput**, **Windows UI Automation** (automatic on-screen keyboard), **Win32 ToolHelp** (game auto-pause), **WinHTTP** (GitHub update checker), and **Win32 `SendInput`**.
 
@@ -45,7 +45,7 @@ Native **Windows 11 WinUI 3** controller-to-mouse/keyboard mapping utility built
 - **Run at Windows Startup (Minimized to Tray):** Native Settings toggle that adds/removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Flow Mapper` with `--minimized` (and automatically upgrades legacy entries without `--minimized`), plus matching autostart task inside the installer.
 - **Configure Mappings & Pointer Tuning:** Bind any button or trigger to Single Keys, Custom Key Combos (`Ctrl/Shift/Alt/Win + Key`), Mouse Buttons, Scroll directions, or 55+ built-in Windows/window/editing/browser/media system shortcuts. Includes dual live stick dead-zone visualizers, sensitivity, inner/outer radial dead zones, scroll speed, trigger press threshold, acceleration curve exponent, and X/Y inversion.
 - **Profiles & Safety:** Named profiles in `%APPDATA%\FlowMapper\profiles\` (schema v3 with automatic migration from `%APPDATA%\InputBeams` and v1/v2 configs), import/export JSON, emergency Pause/Resume header button & combo, and guaranteed synthetic key/mouse release.
-- **Self-Contained Installer & Custom Icon:** Multi-size transparent squircle icon (`assets/app.ico`, `assets/icon.png`) embedded in `flow_mapper.exe` and the TitleBar, plus an Inno Setup 6 installer (`dist/FlowMapper-Setup-0.4.0.exe`) bundling the private Windows App Runtime.
+- **Self-Contained Installer & Custom Icon:** Multi-size transparent squircle icon (`assets/app.ico`, `assets/icon.png`) embedded in `flow_mapper.exe` and the TitleBar, plus an Inno Setup 6 installer (`dist/FlowMapper-Setup-0.4.1.exe`) bundling the private Windows App Runtime.
 
 ## Build & Run
 
