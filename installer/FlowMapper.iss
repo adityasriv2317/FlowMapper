@@ -1,8 +1,8 @@
-; Flow Mapper v0.4.0 Windows Installer Script (Inno Setup 6)
+; Flow Mapper v0.4.1 Windows Installer Script (Inno Setup 6)
 ; Packages the self-contained WinUI 3 (windows-reactor) build staged in ..\dist\staging
 
 #define AppName "Flow Mapper"
-#define AppVersion "0.4.0"
+#define AppVersion "0.4.1"
 #define AppPublisher "Flow Mapper"
 #define AppExeName "flow_mapper.exe"
 #define AppURL "https://github.com/adityasriv2317/FlowMapper"

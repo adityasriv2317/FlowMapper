@@ -57,7 +57,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
 $versionMatch = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"')
-$appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '0.4.0' }
+$appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '0.4.1' }
 $installer = Join-Path $distDir "FlowMapper-Setup-$appVersion.exe"
 $sizeMB = [Math]::Round((Get-Item $installer).Length / 1MB, 2)
 Write-Host "Installer ready: $installer ($sizeMB MB)"

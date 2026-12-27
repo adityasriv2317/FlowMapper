@@ -2,7 +2,7 @@
 
 **Project:** Flow Mapper (formerly InputBeams)  
 **Crate / Binary:** `flow_mapper` (`flow_mapper.exe`)  
-**Current Version:** `0.4.0` (schema version `3`)  
+**Current Version:** `0.4.1` (schema version `3`)  
 **Platform:** Windows 11 desktop (x64, Rust edition `2024`)  
 **UI Framework:** Native WinUI 3 via `windows-reactor` `0.101.0` (pure Rust, no XAML, Mica backdrop)  
 **Repository:** https://github.com/adityasriv2317/FlowMapper  
@@ -39,7 +39,7 @@ Treat this document as the working source of truth for AI coding agents operatin
 
 ```text
 FlowMapper/
-├── Cargo.toml                  # Package metadata (flow_mapper v0.4.0, edition 2024, self-contained feature)
+├── Cargo.toml                  # Package metadata (flow_mapper v0.4.1, edition 2024, self-contained feature)
 ├── Cargo.lock
 ├── build.rs                    # Compiles assets/app.rc via rc.exe; runs windows_reactor_setup when self-contained
 ├── README.md                   # User-facing overview and build commands
