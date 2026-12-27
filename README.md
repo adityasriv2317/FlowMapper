@@ -68,3 +68,7 @@ powershell -ExecutionPolicy Bypass -File installer\build_installer.ps1
 - Only XInput controllers are supported; Guide button (standard XInput), Touchpad, and Gyroscope remain unavailable/planned.
 - Windows UIPI prevents `SendInput` from controlling elevated (Administrator) windows or secure desktops.
 - `windows-reactor` is a Microsoft preview crate; public APIs may evolve in future minor releases.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
